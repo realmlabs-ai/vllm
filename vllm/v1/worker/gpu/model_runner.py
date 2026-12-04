@@ -2018,7 +2018,7 @@ class GPUModelRunner(
                 self._capture_build_plan(input_batch)
 
             # Persistent buffers: a FULL cudagraph replay reads this step's values.
-            self._update_neuron_steering_index(scheduler_output, input_batch)
+            self._update_neuron_steering_index(input_batch)
 
             if self.lora_config:
                 # Activate LoRA adapters.

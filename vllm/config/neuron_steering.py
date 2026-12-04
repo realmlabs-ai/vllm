@@ -10,7 +10,7 @@ and 101 activation percentiles ``qA``. A request steers with a spec string::
 
 which rewrites the top ``k`` neurons of the ranking at every token of that request::
 
-    h < -h + c * s * relu(s * (h - theta))
+    h_new = h + c * s * relu(s * (h - theta))
 
 with ``theta = qA[j][round(100 q)]`` if ``s > 0`` else ``qA[j][100 - round(100 q)]``, and
 ``c = -(1 + strength)`` (reflect: away from the behaviour) or ``c = strength`` (amplify: toward).

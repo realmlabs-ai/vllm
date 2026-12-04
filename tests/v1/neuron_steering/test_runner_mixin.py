@@ -9,6 +9,7 @@ are zero past the live tokens and after the last steered request leaves.
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from torch import nn
@@ -62,11 +63,17 @@ def _new_req(req_id, spec):
 
 
 def _step(runner, counts):
-    """Run one step over ``counts`` (req_id -> scheduled tokens), in dict order."""
-    batch = SimpleNamespace(num_reqs=len(counts), req_ids=list(counts))
-    runner._update_neuron_steering_index(
-        SimpleNamespace(num_scheduled_tokens=counts), batch
+    """Run one step over ``counts`` (req_id -> scheduled tokens), in dict order.
+
+    The batch carries the forward's token layout: request ``i`` owns the tokens
+    ``query_start_loc[i]:query_start_loc[i + 1]``.
+    """
+    batch = SimpleNamespace(
+        num_reqs=len(counts),
+        req_ids=list(counts),
+        query_start_loc_np=np.concatenate(([0], np.cumsum(list(counts.values())))),
     )
+    runner._update_neuron_steering_index(batch)
 
 
 def _values(vecs):
@@ -172,3 +179,42 @@ def test_vectors_are_the_ones_the_mlps_read(runner_and_vecs):
     for mlp in model.mlps:
         for attr, v in zip(NSTEER_TOKEN_ATTRS, vecs):
             assert getattr(mlp, attr) is v
+
+
+def test_layout_comes_from_the_batch_not_from_request_order(runner_and_vecs):
+    runner, vecs, _ = runner_and_vecs
+    runner._neuron_steering_add_request(_new_req("a", SPEC_A))
+    runner._neuron_steering_add_request(_new_req("b", SPEC_B))
+    runner._neuron_steering_add_request(_new_req("idle", SPEC_A))
+    # b first, a second, an admitted steered request with no tokens this step.
+    batch = SimpleNamespace(
+        num_reqs=3,
+        req_ids=["b", "a", "idle"],
+        # One extra trailing entry, as in a padded batch, must be ignored.
+        query_start_loc_np=np.array([0, 2, 5, 5, 9]),
+    )
+    runner._update_neuron_steering_index(batch)
+    ka, kb = CFG.parse(SPEC_A)[0], CFG.parse(SPEC_B)[0]
+    assert vecs[0].tolist() == [kb] * 2 + [ka] * 3 + [0] * (MAX_TOKENS - 5)
+
+
+def test_preempted_request_is_steered_again_when_readmitted(runner_and_vecs):
+    runner, vecs, _ = runner_and_vecs
+    runner._neuron_steering_add_request(_new_req("a", SPEC_A))
+    _step(runner, {"a": 2, "other": 1})
+    steered = _values(vecs)
+    assert steered[0][:2].any()
+
+    # Preemption drops the spec; the request is then absent from the batch.
+    runner._neuron_steering_finish_requests({"a"})
+    _step(runner, {"other": 1})
+    assert not any(v.any() for v in vecs)
+    # A resumed request that is not re-added would silently run unsteered.
+    _step(runner, {"a": 2, "other": 1})
+    assert not any(v.any() for v in vecs)
+
+    # Resumption re-admits it as a new request, which re-parses its spec.
+    runner._neuron_steering_add_request(_new_req("a", SPEC_A))
+    _step(runner, {"a": 2, "other": 1})
+    for before, after in zip(steered, vecs):
+        assert torch.equal(before, after)

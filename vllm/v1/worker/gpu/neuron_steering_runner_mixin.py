@@ -16,7 +16,7 @@ import numpy as np
 import torch
 
 if TYPE_CHECKING:
-    from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
+    from vllm.v1.core.sched.output import NewRequestData
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
 
@@ -49,9 +49,7 @@ class NeuronSteeringRunnerMixin:
             self._nsteer_reqs.pop(req_id, None)
 
     @torch.inference_mode()
-    def _update_neuron_steering_index(
-        self, scheduler_output: SchedulerOutput, input_batch: InputBatch
-    ) -> None:
+    def _update_neuron_steering_index(self, input_batch: InputBatch) -> None:
         if not self._nsteer_enabled:
             return
         if not self._nsteer_resolved:
@@ -80,14 +78,9 @@ class NeuronSteeringRunnerMixin:
                     v.zero_()
                 self._nsteer_dirty = False
             return
-        counts = np.fromiter(
-            (
-                scheduler_output.num_scheduled_tokens.get(req_ids[i], 0)
-                for i in range(num_reqs)
-            ),
-            dtype=np.int64,
-            count=num_reqs,
-        )
+        # Token layout of the forward: request i owns the tokens in
+        # query_start_loc[i]:query_start_loc[i + 1].
+        counts = np.diff(input_batch.query_start_loc_np[: num_reqs + 1])
         per_req = [reqs.get(req_ids[i], (0, 0, 0.0)) for i in range(num_reqs)]
         cols = (
             np.fromiter((r[0] for r in per_req), dtype=np.int64, count=num_reqs),

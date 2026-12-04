@@ -10,7 +10,7 @@ many of the ranking's top neurons the token's request steers; 0 = none), ``q`` (
 index) and ``c`` (coefficient). For every token and every neuron of the layer::
 
     active = rank < k
-    h[n] <- h[n] + (c * active) * s * relu(s * (h[n] - theta[q]))
+    h_new[n] = h[n] + (c * active) * s * relu(s * (h[n] - theta[q]))
 
 computed in float32 and cast back, matching the HF reference hooks. An inactive neuron or an
 unsteered token (``k = 0``, ``c = 0``) gets ``h + 0``: its value is written back unchanged.
