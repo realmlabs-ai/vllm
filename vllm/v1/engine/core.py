@@ -1931,8 +1931,6 @@ class EngineCoreProc(EngineCore):
                     # fixed 1.0 s tick put a ~1 s floor on every lone
                     # capture_wait request.
                     try:
-                        # REPLAY: upstream #55700 disables the watchdog around
-                        # the idle blocking get; keep that for the timed get.
                         with get_watch_dog().disable():
                             req = self.input_queue.get(
                                 timeout=self._capture_drain_timeout

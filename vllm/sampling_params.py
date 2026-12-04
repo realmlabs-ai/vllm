@@ -734,15 +734,8 @@ class SamplingParams(
             # the output of prompt logprobs may less than n_prompt_tokens,
             # we need to skip reading cache at this request.
             #
-            # (fork) The capture case is handled separately, not here: a
-            # prefix-cache hit skips the forward pass for the cached prefix, so
-            # the hook taps never fire on those positions. But that only
-            # conflicts when the capture actually taps a prompt position.
-            # Whether it does is not known until the consumer specs are
-            # resolved at admission, so the decision lives in
-            # ``Request.get_prefix_cache_hit_limit`` (unclassified -> 0) and
-            # ``KVCacheManager.get_computed_blocks`` (prompt-touching clamp) via
-            # ``capture_touches_prompt`` rather than in this constructor.
+            # Capture is handled separately, once its specs are resolved at
+            # admission (see ``capture_touches_prompt``).
             self.skip_reading_prefix_cache = (
                 self.prompt_logprobs is not None
                 or self.prompt_logprob_token_ids is not None

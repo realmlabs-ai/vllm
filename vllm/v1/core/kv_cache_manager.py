@@ -355,9 +355,6 @@ class KVCacheManager:
         # the single last token, because allocate_slots() requires
         # num_computed_tokens to be block-size aligned. Removing this limitation
         # could slightly improve performance in the future.
-        # REPLAY: upstream #60960 folds the request's own bound (prompt-score
-        # start, skip-reads) and the caller bound into get_max_cache_hit_length;
-        # the fork's capture clamp is applied on top of that.
         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
 
         # A prompt-touching capture request caps the hit at its lowest

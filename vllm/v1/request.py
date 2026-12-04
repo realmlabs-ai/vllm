@@ -382,13 +382,10 @@ class Request:
         0 when the request skips cache reads, the first scored prompt row for
         prompt scoring, or None when unbounded.
         See docs/training/prompt_token_id_logprobs.md."""
-        # Fork (capture): a capture-bearing request whose classification is
-        # unknown (``capture_touches_prompt is None``) skips prefix-cache reuse
-        # entirely -- a cache hit never fires the hook taps on the cached
-        # prefix, and we cannot know which positions are tapped. Classified
-        # prompt-touching captures are clamped dynamically in
-        # ``KVCacheManager.get_computed_blocks`` (activation-store serve or
-        # ``get_capture_prefix_cache_limit``), not here.
+        # A capture request of unknown classification (``capture_touches_prompt
+        # is None``) skips cache reads: a hit never fires the hook taps on the
+        # cached prefix. Classified captures are clamped in
+        # ``KVCacheManager.get_computed_blocks``.
         sp = self.sampling_params
         if sp is not None and sp.capture and sp.capture_touches_prompt is None:
             return 0
