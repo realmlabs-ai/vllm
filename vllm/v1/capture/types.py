@@ -7,8 +7,6 @@ so consumers can dispatch on captured activations without further
 round-tripping. Unit tests exercising the dataclasses stay cheap by
 using small CPU tensors.
 
-See ``docs/design/capture_consumers.md`` § "Core Types" for the
-authoritative field-by-field spec.
 """
 
 from __future__ import annotations
@@ -207,9 +205,7 @@ class CaptureChunk:
     row_offset: int
     # Which forward step produced this chunk.
     step_index: int
-    # Per-chunk context — see ``docs/design/capture_consumers.md``
-    # § "Manager Runtime" for what the manager populates and
-    # § "Known Limitations" for the gaps.
+    # Per-chunk context populated by the manager.
     metadata: dict[str, Any] = field(default_factory=dict)
 
 

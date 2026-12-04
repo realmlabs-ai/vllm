@@ -14,8 +14,6 @@ only when you need one of:
 - Chunk-level visibility into ``row_offset`` / ``step_index`` beyond
   what the batched consumer exposes.
 - A custom threading / concurrency model.
-
-See ``docs/design/capture_consumers.md`` § "Sinks and Consumers".
 """
 
 from __future__ import annotations

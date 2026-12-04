@@ -12,8 +12,6 @@ and drains finalized results onto ``ModelRunnerOutput``.
 It deliberately keeps its own per-request bookkeeping rather than piggybacking
 on runner state, because v2's ``RequestState`` does not retain ``sampling_params``
 or capture specs past ``add_requests``.
-
-See ``docs/design/v2_runner_steering_capture.md`` for the full contract.
 """
 
 from __future__ import annotations

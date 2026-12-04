@@ -22,9 +22,8 @@ The checks performed here are the ones that can't be done at
    ``num_computed_tokens`` (prefix-cache hits that were never
    forwarded).
 
-Tensor / pipeline / expert / data parallelism are all supported for
-the replicated residual hooks; see the parallelism note at the
-rejection site (now removed) and ``docs/design/capture_parallelism.md``.
+Capture requires tensor_parallel_size == pipeline_parallel_size == 1, which
+is enforced at engine-config time.
 
 Runtime concerns (writer pool, plan building, finalization) are not
 this module's job.

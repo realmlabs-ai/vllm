@@ -11,9 +11,6 @@ and the request's
 :class:`CaptureContext` — and the worker re-runs the identical resolution at
 registration. Centralizing it here keeps the two entry points exactly in
 step so the scheduler's prefix-cache decision is the same on both paths.
-
-See ``docs/design/capture_consumers.md`` (§Prefix-Cache Interaction) for how
-the stamped flags drive the B/C/A reuse layers.
 """
 
 from __future__ import annotations

@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """In-process content-addressed store of captured pristine residuals.
 
-Step A of the prefix-cache/capture roadmap (see
-``docs/design/capture_consumers.md`` § "Prefix-Cache Interaction"). A
+Step A of the prefix-cache/capture roadmap. A
 prompt-touching capture normally re-forwards from its lowest captured
 prompt position (step C) so that position's residual is produced. When an
 earlier request sharing the same prefix already captured that residual,
