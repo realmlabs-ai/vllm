@@ -662,6 +662,11 @@ class Worker(WorkerBase):
 
     # FIXME(youkaichao & ywang96): Use TorchDispatchMode instead of memory pool
     # to hijack tensor allocation.
+    def drain_pending_capture_results(self) -> dict:
+        """collective_rpc target -- see GPUModelRunner.drain_pending_capture_results."""  # noqa: E501
+        fn = getattr(self.model_runner, "drain_pending_capture_results", None)
+        return fn() if fn is not None else {}
+
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         with (
             self._maybe_get_memory_pool_context(tag="weights"),
@@ -1720,6 +1725,47 @@ class Worker(WorkerBase):
 
     def pin_lora(self, lora_id: int) -> bool:
         return self.model_runner.pin_lora(lora_id)
+
+    def set_steering_vectors(
+        self,
+        vectors: dict[str, dict[int, list[float]]] | None = None,
+        prefill_vectors: dict[str, dict[int, list[float]]] | None = None,
+        decode_vectors: dict[str, dict[int, list[float]]] | None = None,
+        replace: bool = False,
+        validate_only: bool = False,
+    ) -> tuple[int, int, list[int]]:
+        return self.model_runner.set_steering_vectors(
+            vectors=vectors,
+            prefill_vectors=prefill_vectors,
+            decode_vectors=decode_vectors,
+            replace=replace,
+            validate_only=validate_only,
+        )
+
+    def clear_steering_vectors(self) -> None:
+        return self.model_runner.clear_steering_vectors()
+
+    def list_steerable_layers(self) -> dict[int, list[str]]:
+        return self.model_runner.list_steerable_layers()
+
+    def get_steering_status(self) -> dict:
+        return self.model_runner.get_steering_status()
+
+    def register_steering_modules(
+        self,
+        modules: dict[str, dict],
+        replace: bool = False,
+    ) -> None:
+        return self.model_runner.register_steering_modules(modules, replace=replace)
+
+    def unregister_steering_modules(self, names: list[str]) -> None:
+        return self.model_runner.unregister_steering_modules(names)
+
+    def pre_materialize_steering_module(self, name: str) -> list[tuple[int, str]]:
+        return self.model_runner.pre_materialize_steering_module(name)
+
+    def release_pre_materialized_steering_module(self, name: str) -> None:
+        return self.model_runner.release_pre_materialized_steering_module(name)
 
     def check_health(self) -> None:
         # worker will always be healthy as long as it's running.

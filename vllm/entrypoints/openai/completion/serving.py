@@ -7,6 +7,7 @@ import json
 import time
 from collections.abc import AsyncGenerator, AsyncIterator
 from collections.abc import Sequence as GenericSequence
+from http import HTTPStatus
 from typing import cast
 
 from fastapi import Request
@@ -23,6 +24,12 @@ from vllm.entrypoints.generate.base.serving import (
     clamp_prompt_logprobs,
     completion_top_logprobs_limit,
     format_token_id_placeholder,
+)
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    CaptureResultResponse,
+)
+from vllm.entrypoints.openai.chat_completion.serving import (
+    _build_capture_results_response as _build_capture_results_response_chat,
 )
 from vllm.entrypoints.openai.completion.protocol import (
     CompletionLogProbs,
@@ -51,6 +58,16 @@ from vllm.tokenizers import TokenizerLike
 from vllm.utils.async_utils import merge_async_iterators
 from vllm.utils.collection_utils import as_list
 from vllm.utils.serial_utils import numpy2base64
+from vllm.v1.capture import (
+    CaptureConsumer,
+    CaptureValidationError,
+    UnknownCaptureConsumerError,
+)
+from vllm.v1.capture import registry as capture_registry
+from vllm.v1.capture.admission import (
+    build_capture_context,
+    resolve_capture_prefix_flags,
+)
 
 logger = init_logger(__name__)
 
@@ -132,6 +149,19 @@ def _delta_frame_template(
     return prefix, infix, suffix
 
 
+def _build_capture_results_response(
+    request: CompletionRequest,
+    final_res: RequestOutput,
+) -> dict[str, CaptureResultResponse] | None:
+    """Convert per-consumer capture results into the legacy-completion response.
+
+    Thin adapter over
+    :func:`vllm.entrypoints.openai.chat_completion.serving._build_capture_results_response`
+    so the two endpoints share a single payload-coercion code path.
+    """
+    return _build_capture_results_response_chat(request, final_res)  # type: ignore[arg-type]
+
+
 class OpenAIServingCompletion(GenerateBaseServing):
     def __init__(
         self,
@@ -168,6 +198,61 @@ class OpenAIServingCompletion(GenerateBaseServing):
             if mc.generation_config not in ("auto", "vllm")
             else getattr(mc, "override_generation_config", {}).get("max_new_tokens")
         )
+
+        # Capture-consumer validator cache — mirrors
+        # ``OpenAIServingChat.__init__``.
+        self._capture_consumers: dict[str, CaptureConsumer] = (
+            capture_registry.build_admission_validators(self.engine_client.vllm_config)
+        )
+
+    def _admit_capture(
+        self,
+        *,
+        sampling_params: SamplingParams,
+        engine_input: EngineInput,
+        request_id: str,
+    ) -> ErrorResponse | None:
+        """Run admission validation for the per-request capture dict.
+
+        Mirrors :meth:`OpenAIServingChat._admit_capture`.
+        """
+        if sampling_params.capture is None:
+            return None
+
+        try:
+            num_prompt_tokens = self._extract_prompt_len(engine_input)
+        except Exception as exc:
+            return self.create_error_response(
+                f"capture: failed to determine prompt length: {exc}",
+                status_code=HTTPStatus.BAD_REQUEST,
+                param="capture",
+            )
+
+        try:
+            ctx = build_capture_context(
+                self.engine_client.vllm_config, num_prompt_tokens, request_id
+            )
+        except Exception as exc:
+            return self.create_error_response(
+                f"capture: failed to read model shape: {exc}",
+                status_code=HTTPStatus.BAD_REQUEST,
+                param="capture",
+            )
+
+        # Resolve every per-request spec and stamp the prefix-cache reuse
+        # flags onto ``sampling_params`` (shared with the offline
+        # ``InputProcessor`` path). The raw ``capture`` dict is left in place:
+        # ``CaptureSpec`` is not IPC-serializable, so the worker re-validates
+        # from the original dict after scheduling.
+        try:
+            resolve_capture_prefix_flags(self._capture_consumers, sampling_params, ctx)
+        except (UnknownCaptureConsumerError, CaptureValidationError) as exc:
+            return self.create_error_response(
+                str(exc),
+                status_code=HTTPStatus.BAD_REQUEST,
+                param=getattr(exc, "capture_param", "capture"),
+            )
+        return None
 
     async def render_completion_request(
         self,
@@ -231,6 +316,36 @@ class OpenAIServingCompletion(GenerateBaseServing):
 
         lora_request = self._maybe_get_adapters(request)
 
+        # Named steering module: validate name exists, then pass a
+        # ``(name, scale)`` reference through to ``SamplingParams`` so
+        # the worker resolves against its broadcast registry instead of
+        # the server materializing the full vector spec into the
+        # multiprocessing payload (perf optimization, see PR 7 of
+        # the activation-steering plan).  Inline overrides ride along
+        # unmodified on ``request.steering_vectors`` etc.
+        steering_module_ref: tuple[str, float] | None = None
+        if request.steering_name is not None:
+            steering_registry = (
+                None
+                if raw_request is None
+                else getattr(raw_request.app.state, "steering_module_registry", None)
+            )
+            if steering_registry is None:
+                return self.create_error_response(
+                    "Named steering modules are not available. "
+                    "Ensure the server was started with steering enabled.",
+                    status_code=HTTPStatus.BAD_REQUEST,
+                )
+            if steering_registry.get(request.steering_name) is None:
+                return self.create_error_response(
+                    (
+                        f"Unknown steering module '{request.steering_name}'. "
+                        f"Available: {steering_registry.list_modules() or 'none'}"
+                    ),
+                    status_code=HTTPStatus.BAD_REQUEST,
+                )
+            steering_module_ref = (request.steering_name, 1.0)
+
         # Extract data_parallel_rank from header (router can inject it)
         data_parallel_rank = self._get_data_parallel_rank(raw_request)
 
@@ -257,8 +372,26 @@ class OpenAIServingCompletion(GenerateBaseServing):
                     max_tokens,
                     self.default_sampling_params,
                 )
+                # Attach the named-module reference (validated above).
+                # Worker resolves the (name, scale) tuple against its
+                # broadcast registry; we never serialize the resolved
+                # vectors over multiprocessing.
+                if steering_module_ref is not None:
+                    sampling_params.steering_module_ref = steering_module_ref
 
             request_id_item = f"{request_id}-{i}"
+
+            # Per-request capture-consumer admission validation. Each
+            # prompt admits separately against the same shared spec dict
+            # because each prompt has its own engine input / token length.
+            if isinstance(sampling_params, SamplingParams) and sampling_params.capture:
+                error_response = self._admit_capture(
+                    sampling_params=sampling_params,
+                    engine_input=engine_input,
+                    request_id=request_id_item,
+                )
+                if error_response is not None:
+                    return error_response
 
             self._log_inputs(
                 request_id_item,
@@ -336,6 +469,21 @@ class OpenAIServingCompletion(GenerateBaseServing):
                     final_res.prompt = self._extract_prompt_text(engine_inputs[i])
 
             final_res_batch_checked = cast(list[RequestOutput], final_res_batch)
+
+            if (
+                request.capture
+                and getattr(request, "capture_wait", False)
+                and final_res_batch
+                and not final_res_batch[0].capture_results
+                and hasattr(self.engine_client, "wait_for_capture_results")
+            ):
+                # Capture writes are asynchronous; hold the response until
+                # this request's results finalize (files durable).
+                late = await self.engine_client.wait_for_capture_results(
+                    final_res_batch[0].request_id
+                )
+                if late:
+                    final_res_batch[0].capture_results = late
 
             response = self.request_output_to_completion_response(
                 final_res_batch_checked,
@@ -828,6 +976,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
 
         request_metadata.final_usage_info = usage
 
+        capture_results: dict[str, CaptureResultResponse] | None = None
         per_request_metrics: PerRequestMetrics | None = None
         # Per-request metrics (timing + spec-decode acceptance) describe a single
         # generation stream, so suppress them when they cannot be attributed to
@@ -850,6 +999,9 @@ class OpenAIServingCompletion(GenerateBaseServing):
         if final_res_batch:
             kv_transfer_params = final_res_batch[0].kv_transfer_params
             ec_transfer_params = final_res_batch[0].ec_transfer_params
+            capture_results = _build_capture_results_response(
+                request, final_res_batch[0]
+            )
 
         return CompletionResponse(
             id=request_id,
@@ -861,6 +1013,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
             kv_transfer_params=kv_transfer_params,
             ec_transfer_params=ec_transfer_params,
             metrics=per_request_metrics,
+            capture_results=capture_results,
         )
 
     def _create_completion_logprobs(

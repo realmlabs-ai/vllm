@@ -1921,8 +1921,35 @@ class EngineCoreProc(EngineCore):
                     waited = True
             block = self.process_input_queue_block
             try:
-                with get_watch_dog().disable():
-                    req = self.input_queue.get(block=block)
+                if block and self.vllm_config.capture_consumers_config is not None:
+                    # Capture finalize is asynchronous (writer threads); when
+                    # the engine is idle there is no ModelRunnerOutput to
+                    # carry late results to ``capture_wait`` clients. Finalize
+                    # lands within milliseconds of the final step, so poll
+                    # fast right after going idle and back off exponentially
+                    # to a 1 Hz heartbeat once drains come up empty -- a
+                    # fixed 1.0 s tick put a ~1 s floor on every lone
+                    # capture_wait request.
+                    try:
+                        # REPLAY: upstream #55700 disables the watchdog around
+                        # the idle blocking get; keep that for the timed get.
+                        with get_watch_dog().disable():
+                            req = self.input_queue.get(
+                                timeout=self._capture_drain_timeout
+                            )
+                    except queue.Empty:
+                        if self._emit_late_capture_results():
+                            self._capture_drain_timeout = 0.005
+                        else:
+                            self._capture_drain_timeout = min(
+                                self._capture_drain_timeout * 2, 1.0
+                            )
+                        continue
+                else:
+                    with get_watch_dog().disable():
+                        req = self.input_queue.get(block=block)
+                # Activity means new results may be imminent: re-arm fast polling.
+                self._capture_drain_timeout = 0.005
                 self._handle_client_request(*req)
             except queue.Empty:
                 break
@@ -1943,6 +1970,39 @@ class EngineCoreProc(EngineCore):
         if records and (stats := self.scheduler.make_stats()) is not None:
             stats.iteration_records = records
             self.output_queue.put_nowait((0, EngineCoreOutputs(scheduler_stats=stats)))
+    # Idle-loop drain cadence; reset to fast on any activity or emission
+    # (see _process_input_queue).
+    _capture_drain_timeout: float = 0.005
+
+    def _emit_late_capture_results(self) -> bool:
+        """Deliver capture results that finalized while the engine is idle.
+
+        Returns whether anything was emitted, so the idle loop can keep
+        polling fast while results are still trickling in.
+        """
+        from vllm.v1.engine import EngineCoreOutputs
+
+        merged: dict = {}
+        for rank_results in self.model_executor.collective_rpc(
+            "drain_pending_capture_results"
+        ):
+            if rank_results:
+                merged.update(rank_results)
+        if not merged:
+            return False
+        # Route each request's late results to the front-end that issued it
+        # (default 0), so multi-client / data-parallel deployments don't lose
+        # them to client 0.
+        from collections import defaultdict
+
+        by_client: dict[int, dict] = defaultdict(dict)
+        for rid, res in merged.items():
+            by_client[self.scheduler.take_capture_client_index(rid)][rid] = res
+        for client_index, results in by_client.items():
+            self.output_queue.put_nowait(
+                (client_index, EngineCoreOutputs(late_capture_results=results))
+            )
+        return True
 
     def _process_engine_step(self) -> bool:
         """Called only when there are unfinished local requests."""

@@ -29,6 +29,7 @@ from vllm.utils.math_utils import cdiv
 from .attention import AttentionConfig, HiSparseConfig
 from .aux_output import AuxOutputConfig
 from .cache import CacheConfig
+from .capture_consumers import CaptureConsumersConfig
 from .compilation import (
     CompilationConfig,
     CompilationMode,
@@ -58,6 +59,8 @@ from .profiler import ProfilerConfig
 from .reasoning import ReasoningConfig
 from .scheduler import SchedulerConfig
 from .speculative import SpeculativeConfig
+from .neuron_steering import NeuronSteeringConfig
+from .steering import SteeringConfig
 from .structured_outputs import StructuredOutputsConfig
 from .utils import (
     CompileFactors,
@@ -84,6 +87,46 @@ else:
     KVCacheGroup = Any
 
 logger = init_logger(__name__)
+
+# Qualified name of the activation-capture custom op. Registered as a graph
+# split point when capture is configured so a per-request capture forces only
+# the tapped region eager, keeping the rest of the model on piecewise cudagraphs.
+CAPTURE_RESIDUAL_SPLIT_OP = "vllm::capture_residual"
+
+
+def maybe_add_capture_split_op(
+    compilation_config: CompilationConfig,
+    capture_enabled: bool,
+) -> None:
+    """Register ``vllm::capture_residual`` as a graph split point when capture
+    is configured, enabling the capture-aware piecewise cudagraph fallback.
+
+    A per-request (client-spec) capture on a decode step runs a dynamic,
+    variable-size ``index_select`` gather that cannot be recorded into a
+    cudagraph, so its enclosing region must run eager. Making the capture op a
+    split point isolates that region: only the tapped segment breaks out of the
+    piecewise cudagraph while every other segment keeps replaying, instead of
+    forcing the whole step eager (``CUDAGraphMode.NONE``).
+
+    This is a no-op unless capture is configured AND piecewise cudagraphs are
+    actually built via the FX-level split path. Inductor-partition mode
+    (``use_inductor_graph_partition=True``) drives partitioning through Inductor
+    rules rather than ``splitting_ops``, so registering the op there would have
+    no effect; that path is left to a follow-up (it needs the op added as an
+    inductor partition rule, see perf/capture-piecewise-eager notes).
+    """
+    if not capture_enabled:
+        return
+    if not compilation_config.cudagraph_mode.has_piecewise_cudagraphs():
+        return
+    if compilation_config.use_inductor_graph_partition:
+        return
+    splitting_ops = compilation_config.splitting_ops
+    if splitting_ops is None:
+        return
+    if CAPTURE_RESIDUAL_SPLIT_OP not in splitting_ops:
+        splitting_ops.append(CAPTURE_RESIDUAL_SPLIT_OP)
+
 
 _QWEN3_5_ARCHITECTURES = frozenset(
     {
@@ -480,6 +523,15 @@ class VllmConfig:
     """Kernel configuration."""
     lora_config: LoRAConfig | None = None
     """LoRA configuration."""
+    capture_consumers_config: CaptureConsumersConfig | None = None
+    """Capture-consumer framework configuration. ``None`` means no
+    consumers are registered. Set via ``--capture-consumers`` CLI flag
+    or programmatically via ``LLM(capture_consumers=...)``."""
+    steering_config: SteeringConfig | None = None
+    """Per-request activation steering configuration."""
+    neuron_steering_config: NeuronSteeringConfig | None = None
+    """Per-request neuron steering over a fixed ranking (``--neuron-steering-ranking``).
+    ``None`` means no neuron-steering buffers or ops anywhere in the model."""
     speculative_config: SpeculativeConfig | None = None
     """Speculative decoding configuration."""
     num_hash_lookahead_tokens: int = Field(default=0, init=False)
@@ -600,6 +652,14 @@ class VllmConfig:
             "ec_transfer": get_factors(self.ec_transfer_config),
             "aux_output": get_factors(self.aux_output_config),
         }
+        # Fork (capture/steering): these configs predate upstream's
+        # compile_factors() protocol and expose compute_hash() instead.
+        for _key, _cfg in (
+            ("capture_consumers", self.capture_consumers_config),
+            ("steering", self.steering_config),
+            ("neuron_steering", self.neuron_steering_config),
+        ):
+            factors[_key] = "None" if _cfg is None else _cfg.compute_hash()
         if include_version:
             from vllm import __version__
 
@@ -2309,6 +2369,14 @@ class VllmConfig:
         self.compilation_config.set_splitting_ops_for_v1(
             all2all_backend=self.parallel_config.all2all_backend,
             data_parallel_size=effective_dp_size,
+        )
+
+        maybe_add_capture_split_op(
+            self.compilation_config,
+            capture_enabled=(
+                self.capture_consumers_config is not None
+                and self.capture_consumers_config.piecewise_capture_fallback
+            ),
         )
 
         # final check of cudagraph mode after all possible updates

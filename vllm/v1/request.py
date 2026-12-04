@@ -6,6 +6,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -84,8 +85,16 @@ class Request:
         abort_immediately: bool = False,
         kv_hints: KvHintsEnvelope | None = None,
         block_hashes: list["BlockHash"] | None = None,
+        external_req_id: str | None = None,
     ) -> None:
         self.request_id = request_id
+        # The original client-supplied request id (the id the API returned).
+        # ``request_id`` above is the vLLM-internal id, which adds a random
+        # suffix unless randomization is disabled. ``external_req_id`` lets
+        # downstream consumers (e.g. capture) correlate back to the client.
+        # Optional/None-safe: equals the internal id when randomization is
+        # off, and is unset for synthetically constructed requests.
+        self.external_req_id = external_req_id
         self.client_index = client_index
         self.priority = priority
         self.sampling_params = sampling_params
@@ -243,6 +252,16 @@ class Request:
         # from the first block they don't cover. Hidden from the cyclic GC: it
         # only holds bytes, one per block.
         self.block_hashes: list[BlockHash] = gc_untrack(block_hashes or [])
+        self.block_hash_prefill_steering_config_hash = self.prefill_steering_config_hash
+        self.block_hash_decode_steering_config_hash = self.decode_steering_config_hash
+        # REPLAY: frontend-precomputed hashes (upstream #63842, Rust frontend) do
+        # not fold in per-request steering hashes, so they are wrong for a
+        # steered request; drop them and let the (steering-aware) hasher rebuild.
+        if self.block_hashes and (
+            self.block_hash_prefill_steering_config_hash
+            or self.block_hash_decode_steering_config_hash
+        ):
+            self.block_hashes.clear()
         # Store the block hasher without binding self to avoid creating a
         # reference cycle (Request -> partial -> Request) that prevents
         # immediate garbage collection via reference counting.
@@ -269,6 +288,7 @@ class Request:
     ) -> "Request":
         return cls(
             request_id=request.request_id,
+            external_req_id=request.external_req_id,
             client_index=request.client_index,
             prompt_token_ids=request.prompt_token_ids,
             prompt_embeds=request.prompt_embeds,
@@ -318,6 +338,35 @@ class Request:
         )
         del self.block_hashes[num_valid_hashes:]
         self._prompt_embeds_per_block_hashes.clear()
+    def set_block_hash_steering_overrides(
+        self,
+        prefill_hash: int | None = None,
+        decode_hash: int | None = None,
+    ) -> None:
+        """Update the steering hashes used for block-hash generation.
+
+        Prefix-cache keys must track the effective steering applied when KV
+        blocks are produced. Scheduler-side capacity checks may temporarily
+        force a request onto the global fallback rows before the per-request
+        steering config can be registered, in which case APC should hash with
+        0 for that phase rather than the deferred per-request hash.
+        """
+        new_prefill_hash = (
+            self.prefill_steering_config_hash if prefill_hash is None else prefill_hash
+        )
+        new_decode_hash = (
+            self.decode_steering_config_hash if decode_hash is None else decode_hash
+        )
+        if (
+            self.block_hash_prefill_steering_config_hash == new_prefill_hash
+            and self.block_hash_decode_steering_config_hash == new_decode_hash
+        ):
+            return
+
+        self.block_hash_prefill_steering_config_hash = new_prefill_hash
+        self.block_hash_decode_steering_config_hash = new_decode_hash
+        self.block_hashes.clear()
+        self.update_block_hashes()
 
     @property
     def use_structured_output(self) -> bool:
@@ -356,6 +405,40 @@ class Request:
     def has_encoder_inputs(self) -> bool:
         return self.num_encoder_inputs > 0
 
+    @cached_property
+    def prefill_steering_config_hash(self) -> int:
+        """0 if no prefill steering, else deterministic hash of vectors.
+
+        Delegates to ``SamplingParams.prefill_steering_config_hash``, which is
+        itself ``@cached_property``. This means many requests sharing the same
+        ``SamplingParams`` instance only compute the hash once across the
+        entire batch, instead of once per request.
+        """
+        if self.sampling_params is None:
+            return 0
+        return self.sampling_params.prefill_steering_config_hash
+
+    @cached_property
+    def decode_steering_config_hash(self) -> int:
+        """0 if no decode steering, else deterministic hash of vectors.
+        See ``prefill_steering_config_hash``."""
+        if self.sampling_params is None:
+            return 0
+        return self.sampling_params.decode_steering_config_hash
+
+    def invalidate_steering_hashes(self) -> None:
+        """Clear cached steering hashes so they recompute from current
+        sampling_params.  Must be called whenever sampling_params is
+        replaced (e.g. streaming session updates)."""
+        self.__dict__.pop("prefill_steering_config_hash", None)
+        self.__dict__.pop("decode_steering_config_hash", None)
+
+    def get_skip_reading_prefix_cache(self) -> bool:
+        # REPLAY: upstream (#60960) replaced the boolean
+        # ``skip_reading_prefix_cache`` attribute with ``prefix_cache_hit_limit``
+        # (0 == skip reads). Kept as a thin compat shim for the fork's tests.
+        return self.get_prefix_cache_hit_limit() == 0
+
     def get_max_cache_hit_length(self, bound: int | None = None) -> int:
         """Longest prefix cache hit allowed, optionally tightened by bound."""
         # The last token is always recomputed to produce logits.
@@ -373,15 +456,42 @@ class Request:
         0 when the request skips cache reads, the first scored prompt row for
         prompt scoring, or None when unbounded.
         See docs/training/prompt_token_id_logprobs.md."""
+        # Fork (capture): a capture-bearing request whose classification is
+        # unknown (``capture_touches_prompt is None``) skips prefix-cache reuse
+        # entirely -- a cache hit never fires the hook taps on the cached
+        # prefix, and we cannot know which positions are tapped. Classified
+        # prompt-touching captures are clamped dynamically in
+        # ``KVCacheManager.get_computed_blocks`` (activation-store serve or
+        # ``get_capture_prefix_cache_limit``), not here.
+        sp = self.sampling_params
+        if sp is not None and sp.capture and sp.capture_touches_prompt is None:
+            return 0
         params = self.sampling_params or self.pooling_params
         if params is not None and params.skip_reading_prefix_cache:
             return 0
-        sp = self.sampling_params
         if sp is not None and (
             sp.prompt_logprobs is not None or sp.prompt_logprob_token_ids is not None
         ):
             return sp.prompt_logprob_start or 0
         return None
+
+    def get_capture_prefix_cache_limit(self) -> int | None:
+        """Upper bound on prefix-cache hit length imposed by capture.
+
+        A prompt-touching capture must re-forward from its lowest captured
+        prompt position so that position's residual is produced; positions
+        strictly below it may still be served from cache. Returns that floor
+        as a cap on the cache-hit length, or ``None`` when no capture clamp
+        applies (no capture, generated-only, or unclassified — the
+        unclassified case is instead handled by
+        :meth:`get_skip_reading_prefix_cache` skipping reuse entirely).
+        """
+        sp = self.sampling_params
+        if sp is None or not sp.capture:
+            return None
+        if sp.capture_touches_prompt is not True:
+            return None
+        return sp.capture_min_prompt_position
 
     def is_finished(self) -> bool:
         return RequestStatus.is_finished(self.status)

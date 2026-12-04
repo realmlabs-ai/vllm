@@ -4,6 +4,7 @@
 from vllm.config.attention import AttentionConfig, HiSparseConfig
 from vllm.config.aux_output import AuxOutputConfig
 from vllm.config.cache import CacheConfig
+from vllm.config.capture_consumers import CaptureConsumersConfig
 from vllm.config.compilation import (
     CompilationConfig,
     CompilationMode,
@@ -45,6 +46,8 @@ from vllm.config.reasoning import ReasoningConfig
 from vllm.config.scheduler import SchedulerConfig
 from vllm.config.speculative import SpeculativeConfig
 from vllm.config.speech_to_text import SpeechToTextConfig, SpeechToTextParams
+from vllm.config.neuron_steering import NeuronSteeringConfig
+from vllm.config.steering import SteeringConfig
 from vllm.config.structured_outputs import StructuredOutputsConfig
 from vllm.config.utils import (
     ConfigType,
@@ -77,6 +80,8 @@ __all__ = [
     "HiSparseConfig",
     # From vllm.config.cache
     "CacheConfig",
+    # From vllm.config.capture_consumers
+    "CaptureConsumersConfig",
     # From vllm.config.compilation
     "CompilationConfig",
     "CompilationMode",
@@ -137,6 +142,10 @@ __all__ = [
     # From vllm.config.speech_to_text
     "SpeechToTextConfig",
     "SpeechToTextParams",
+    # From vllm.config.steering
+    "SteeringConfig",
+    # From vllm.config.neuron_steering
+    "NeuronSteeringConfig",
     # From vllm.config.structured_outputs
     "StructuredOutputsConfig",
     # From vllm.config.profiler

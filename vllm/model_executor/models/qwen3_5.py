@@ -36,7 +36,19 @@ from transformers import (
     Qwen3_5TextConfig,
 )
 
+import vllm.model_executor.layers.steering  # noqa: F401  # registers custom op
 from vllm.compilation.decorators import support_torch_compile
+from vllm.model_executor.layers.neuron_steering import (
+    neuron_steering_config,
+    register_mlp_neuron_steering,
+    share_neuron_steering_index,
+)
+from vllm.model_executor.layers.steering import (
+    get_steering_buffer_config,
+    get_steering_buffer_dtype,
+    register_steering_buffers,
+    share_steering_index_across_layers,
+)
 from vllm.config import VllmConfig
 from vllm.distributed import (
     get_pp_group,
@@ -141,6 +153,16 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         self.use_attn_reduce_scatter_for_moe = (
             parallel_config.use_sequence_parallel_moe and is_moe_layer
         )
+        max_steering_tokens, max_steering_configs = get_steering_buffer_config(
+            vllm_config
+        )
+        register_steering_buffers(
+            self,
+            config.hidden_size,
+            max_steering_tokens=max_steering_tokens,
+            max_steering_configs=max_steering_configs,
+            dtype=get_steering_buffer_dtype(vllm_config),
+        )
 
         if self.layer_type == "linear_attention":
             self.linear_attn = QwenGatedDeltaNetAttention(
@@ -177,6 +199,12 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 prefix=f"{prefix}.mlp",
+            )
+            register_mlp_neuron_steering(
+                self.mlp,
+                neuron_steering_config(vllm_config),
+                self.layer_idx,
+                config.intermediate_size,
             )
         else:
             raise ValueError(f"Invalid model_type {config.model_type}")
@@ -265,6 +293,15 @@ class Qwen3_5Model(Qwen3NextModel):
 
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers, get_layer, prefix=f"{prefix}.layers"
+        )
+        share_steering_index_across_layers(self.layers)
+        share_neuron_steering_index(
+            [
+                getattr(layer, "mlp", None)
+                for layer in self.layers
+                if hasattr(layer, "mlp")
+            ],
+            vllm_config.scheduler_config.max_num_batched_tokens,
         )
         self.fused_shared_expert_layers = get_fused_shared_expert_layers(
             self,

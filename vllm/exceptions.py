@@ -60,6 +60,10 @@ class PromptUpdateMismatchError(VLLMValidationError):
     """Raised when a multi-modal item has no matching placeholder in the prompt."""
 
 
+class SteeringVectorError(VLLMValidationError):
+    """Raised when a steering vector fails validation (wrong size, non-finite)."""
+
+
 class VLLMNotFoundError(VLLMClientError):
     """vLLM-specific NotFoundError."""
 

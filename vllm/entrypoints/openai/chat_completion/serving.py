@@ -32,6 +32,7 @@ from vllm.entrypoints.openai.chat_completion.message_assembly import (
     get_echo_content,
 )
 from vllm.entrypoints.openai.chat_completion.protocol import (
+    CaptureResultResponse,
     ChatCompletionLogProb,
     ChatCompletionLogProbs,
     ChatCompletionLogProbsContent,
@@ -75,8 +76,99 @@ from vllm.tokenizers import TokenizerLike
 from vllm.utils.collection_utils import as_list
 from vllm.utils.gc_utils import untracked_list
 from vllm.utils.serial_utils import numpy2base64
+from vllm.v1.capture import (
+    CaptureConsumer,
+    CaptureValidationError,
+    UnknownCaptureConsumerError,
+)
+from vllm.v1.capture import registry as capture_registry
+from vllm.v1.capture.admission import (
+    build_capture_context,
+    resolve_capture_prefix_flags,
+)
 
 logger = init_logger(__name__)
+
+
+def _capture_result_to_response_payload(payload: Any) -> dict[str, Any]:
+    """Coerce an opaque consumer payload into a JSON-serializable dict.
+
+    The framework's ``CaptureResult.payload`` is intentionally
+    unconstrained — filesystem consumers typically produce a list of
+    paths, other consumers may return ``None``, a dashboard URL, or
+    arbitrary structured data. Responses need a dict for stable JSON
+    emission, so:
+
+    - ``dict`` flows through unchanged.
+    - ``None`` becomes ``{}`` (consumer declined to share a payload).
+    - ``list`` becomes ``{"items": <list>}``. The filesystem consumer
+      emits ``list[Path]``; converting ``Path`` to ``str`` keeps the
+      dict JSON-safe.
+    - Everything else is wrapped as ``{"value": <payload>}``.
+    """
+
+    def _coerce(p: Any) -> Any:
+        # Results that crossed the engine-IPC boundary (late finalize,
+        # ``capture_wait``) are msgspec round-tripped: ``Path`` objects
+        # arrive as ``bytes``/``str``, not ``Path`` -- so don't rely on
+        # ``__fspath__`` alone. Anything non-JSON-primitive is stringified.
+        if isinstance(p, bytes):
+            return p.decode("utf-8", errors="replace")
+        if isinstance(p, (str, int, float, bool)) or p is None:
+            return p
+        return str(p)
+
+    if payload is None:
+        return {}
+    if isinstance(payload, dict):
+        return {str(k): _coerce(v) for k, v in payload.items()}
+    if isinstance(payload, (list, tuple)):
+        return {"items": [_coerce(p) for p in payload]}
+    return {"value": _coerce(payload)}
+
+
+def _build_capture_results_response(
+    request: ChatCompletionRequest,
+    final_res: RequestOutput,
+) -> dict[str, CaptureResultResponse] | None:
+    """Convert per-consumer capture results into the response dict.
+
+    Returns ``None`` when the dict is empty so serializers omit the
+    response field entirely, keeping the payload small for the common
+    uncaptured request.
+    """
+    results = getattr(final_res, "capture_results", None)
+    if not results:
+        # The request finished generating before its captures finalized
+        # (writes are asynchronous -- a request's files may land seconds
+        # after the response on slow filesystems). If the request opted
+        # into capture, surface that explicitly instead of omitting the
+        # field, so clients can tell "capture pending" from "no capture".
+        requested = getattr(request, "capture", None)
+        if requested:
+            return {
+                name: CaptureResultResponse(
+                    status="pending",
+                    error=None,
+                    payload={
+                        "detail": (
+                            "capture admitted; results are written "
+                            "asynchronously and had not finalized when the "
+                            "response was generated"
+                        )
+                    },
+                )
+                for name in requested
+            }
+        return None
+    response: dict[str, CaptureResultResponse] = {}
+    for name, result in results.items():
+        response[name] = CaptureResultResponse(
+            status=result.status,
+            error=result.error,
+            payload=_capture_result_to_response_payload(result.payload),
+        )
+    return response
 
 
 def _get_mm_token_counts(engine_input: EngineInput) -> dict[str, int]:
@@ -181,6 +273,17 @@ class OpenAIServingChat(GenerateBaseServing):
         self.enable_prompt_tokens_details = enable_prompt_tokens_details
         self.enable_force_include_usage = enable_force_include_usage
         self.enable_per_request_metrics = enable_per_request_metrics
+
+        # Build a capture-consumer validator cache at serving-layer init so
+        # per-request ``validate_client_spec`` calls do not re-import or
+        # re-instantiate consumers. Used only for admission validation — not
+        # for dispatching captures. Keyed exactly as the runner's
+        # ``name_to_index`` (see ``build_admission_validators``) so a client's
+        # ``capture={<name>: ...}`` resolves to the same consumer here and at
+        # the worker.
+        self._capture_consumers: dict[str, CaptureConsumer] = (
+            capture_registry.build_admission_validators(self.engine_client.vllm_config)
+        )
         self.default_sampling_params = self.model_config.get_diff_sampling_param()
         mc = self.model_config
         self.override_max_tokens = (
@@ -347,6 +450,36 @@ class OpenAIServingChat(GenerateBaseServing):
 
         lora_request = self._maybe_get_adapters(request, supports_default_mm_loras=True)
 
+        # Named steering module: validate name exists, then pass a
+        # ``(name, scale)`` reference through to ``SamplingParams`` so
+        # the worker resolves against its broadcast registry instead of
+        # the server materializing the full vector spec into the
+        # multiprocessing payload (perf optimization, see PR 7 of
+        # the activation-steering plan).  Inline overrides ride along
+        # unmodified on ``request.steering_vectors`` etc.
+        steering_module_ref: tuple[str, float] | None = None
+        if request.steering_name is not None:
+            steering_registry = (
+                None
+                if raw_request is None
+                else getattr(raw_request.app.state, "steering_module_registry", None)
+            )
+            if steering_registry is None:
+                return self.create_error_response(
+                    "Named steering modules are not available. "
+                    "Ensure the server was started with steering enabled.",
+                    status_code=HTTPStatus.BAD_REQUEST,
+                )
+            if steering_registry.get(request.steering_name) is None:
+                return self.create_error_response(
+                    (
+                        f"Unknown steering module '{request.steering_name}'. "
+                        f"Available: {steering_registry.list_modules() or 'none'}"
+                    ),
+                    status_code=HTTPStatus.BAD_REQUEST,
+                )
+            steering_module_ref = (request.steering_name, 1.0)
+
         model_name = self.models.model_name(lora_request)
 
         # Extract data_parallel_rank from header (router can inject it)
@@ -387,6 +520,25 @@ class OpenAIServingChat(GenerateBaseServing):
                     max_tokens,
                     self.default_sampling_params,
                 )
+                # Attach the named-module reference (validated above).
+                # Worker resolves the (name, scale) tuple against its
+                # broadcast registry; we never serialize the resolved
+                # vectors over multiprocessing.
+                if steering_module_ref is not None:
+                    sampling_params.steering_module_ref = steering_module_ref
+
+            # Per-request capture-consumer admission validation. Runs
+            # AFTER sampling-params construction (we need the tokenized
+            # prompt length) and BEFORE the request is handed to the
+            # engine so admission failures never consume a slot.
+            if isinstance(sampling_params, SamplingParams) and sampling_params.capture:
+                error_response = self._admit_capture(
+                    sampling_params=sampling_params,
+                    engine_input=engine_input,
+                    request_id=sub_request_id,
+                )
+                if error_response is not None:
+                    return error_response
 
             self._log_inputs(
                 sub_request_id,
@@ -457,6 +609,63 @@ class OpenAIServingChat(GenerateBaseServing):
             parser=parser,
             mm_token_counts=mm_token_counts,
         )
+
+    def _admit_capture(
+        self,
+        *,
+        sampling_params: SamplingParams,
+        engine_input: EngineInput,
+        request_id: str,
+    ) -> ErrorResponse | None:
+        """Run admission validation for the per-request capture dict.
+
+        Iterates each ``(consumer_name, raw_spec)`` entry in
+        ``sampling_params.capture``, looking the consumer up in the
+        serving-layer cache and calling its
+        ``validate_client_spec(raw, ctx)``. The raw payload is left in
+        place (the worker re-validates it; see the NOTE below); on
+        success the resolved positions are used to set
+        ``sampling_params.capture_touches_prompt``. On failure, an HTTP
+        400 ``ErrorResponse`` is returned and the request is rejected
+        before reaching the engine.
+        """
+        if sampling_params.capture is None:
+            return None
+
+        try:
+            num_prompt_tokens = self._extract_prompt_len(engine_input)
+        except Exception as exc:  # pragma: no cover - defensive
+            return self.create_error_response(
+                f"capture: failed to determine prompt length: {exc}",
+                status_code=HTTPStatus.BAD_REQUEST,
+                param="capture",
+            )
+
+        try:
+            ctx = build_capture_context(
+                self.engine_client.vllm_config, num_prompt_tokens, request_id
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            return self.create_error_response(
+                f"capture: failed to read model shape: {exc}",
+                status_code=HTTPStatus.BAD_REQUEST,
+                param="capture",
+            )
+
+        # Resolve every per-request spec and stamp the prefix-cache reuse
+        # flags onto ``sampling_params`` (shared with the offline
+        # ``InputProcessor`` path). The raw ``capture`` dict is left in place:
+        # ``CaptureSpec`` is not IPC-serializable, so the worker re-validates
+        # from the original dict after scheduling.
+        try:
+            resolve_capture_prefix_flags(self._capture_consumers, sampling_params, ctx)
+        except (UnknownCaptureConsumerError, CaptureValidationError) as exc:
+            return self.create_error_response(
+                str(exc),
+                status_code=HTTPStatus.BAD_REQUEST,
+                param=getattr(exc, "capture_param", "capture"),
+            )
+        return None
 
     def get_chat_request_role(self, request: ChatCompletionRequest) -> str:
         return get_chat_response_role(request, self.response_role)
@@ -1163,6 +1372,18 @@ class OpenAIServingChat(GenerateBaseServing):
         # ``final_res.prompt`` is the rendered chat-templated prompt text
         prompt_text = final_res.prompt if request.return_prompt_text else None
 
+        if (
+            request.capture
+            and getattr(request, "capture_wait", False)
+            and not final_res.capture_results
+            and hasattr(self.engine_client, "wait_for_capture_results")
+        ):
+            late = await self.engine_client.wait_for_capture_results(
+                final_res.request_id
+            )
+            if late:
+                final_res.capture_results = late
+
         response = ChatCompletionResponse(
             id=request_id,
             created=created_time,
@@ -1178,6 +1399,7 @@ class OpenAIServingChat(GenerateBaseServing):
             kv_transfer_params=final_res.kv_transfer_params,
             ec_transfer_params=final_res.ec_transfer_params,
             metrics=per_request_metrics,
+            capture_results=_build_capture_results_response(request, final_res),
         )
 
         # Log complete response if output logging is enabled

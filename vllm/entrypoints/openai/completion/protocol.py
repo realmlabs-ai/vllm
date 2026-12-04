@@ -10,6 +10,13 @@ from pydantic import Field, model_validator
 
 import vllm.envs as envs
 from vllm.config import ModelConfig
+from vllm.config.steering_types import (
+    SteeringVectorSpecPacked,
+    unpack_steering_vectors,
+)
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    CaptureResultResponse,
+)
 from vllm.entrypoints.generate.base.protocol import (
     PRIORITY_MAX,
     PRIORITY_MIN,
@@ -297,6 +304,62 @@ class CompletionRequest(OpenAIBaseModel):
             "are always sent immediately. Ignored for non-streaming requests."
         ),
     )
+    capture: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Per-request opt-in for capture consumers, keyed by consumer "
+            "instance name. See "
+            "``ChatCompletionRequest.capture`` for the full schema."
+        ),
+    )
+    capture_wait: bool = Field(
+        default=False,
+        description=(
+            "When true (and `capture` is set), hold the response until this "
+            "request's capture results have finalized (files durable), then "
+            "report them in `capture_results`. Capture writes are otherwise "
+            "asynchronous and may land after the response."
+        ),
+    )
+
+    # Per-request inline steering vectors in binary wire format.  Each entry
+    # is ``{dtype, shape, layer_indices, data: base64, scales?}`` — see
+    # ``vllm.config.steering_types.SteeringHookPacked``.  The packed form
+    # avoids the JSON parse + ``np.asarray(list_of_floats)`` overhead that
+    # dominates inline-request preprocessing on the API-server thread.
+    steering_vectors: SteeringVectorSpecPacked | None = Field(
+        default=None,
+        description="Per-request activation steering vectors keyed by hook "
+        "point name (pre_attn, post_attn, post_block). Each hook carries one "
+        "base64-encoded (num_layers, hidden_size) blob plus a sibling "
+        "layer_indices list (and optional per-row scales).",
+    )
+
+    prefill_steering_vectors: SteeringVectorSpecPacked | None = Field(
+        default=None,
+        description="Phase-specific steering vectors added to base during "
+        "prefill only. Same packed format as steering_vectors.",
+    )
+
+    decode_steering_vectors: SteeringVectorSpecPacked | None = Field(
+        default=None,
+        description="Phase-specific steering vectors added to base during "
+        "decode only. Same packed format as steering_vectors.",
+    )
+
+    neuron_steering: str | None = Field(
+        default=None,
+        description="Neuron-steering spec '<reflect|amplify>:top<k>:<q>:<strength>:all' "
+        "over the ranking the server was started with (--neuron-steering-ranking); "
+        "applied at every token of this request. Unset: no neuron steering.",
+    )
+
+    steering_name: str | None = Field(
+        default=None,
+        description="Name of a pre-registered steering module. "
+        "When set, the named vectors are resolved and additively "
+        "composed with any inline steering vector fields.",
+    )
 
     # --8<-- [end:completion-extra-params]
 
@@ -408,7 +471,7 @@ class CompletionRequest(OpenAIBaseModel):
         if self.ec_transfer_params:
             # Pass in ec_transfer_params via extra_args
             extra_args["ec_transfer_params"] = self.ec_transfer_params
-        return SamplingParams.from_optional(
+        sampling_params = SamplingParams.from_optional(
             n=self.n,
             **sampling_params,
             watermarking=self.watermarking,
@@ -437,7 +500,18 @@ class CompletionRequest(OpenAIBaseModel):
             repetition_detection=self.repetition_detection,
             thinking_token_budget=self.thinking_token_budget,
             routed_experts_prompt_start=self.routed_experts_prompt_start,
+            steering_vectors=unpack_steering_vectors(self.steering_vectors),
+            prefill_steering_vectors=unpack_steering_vectors(
+                self.prefill_steering_vectors
+            ),
+            decode_steering_vectors=unpack_steering_vectors(
+                self.decode_steering_vectors
+            ),
+            neuron_steering=self.neuron_steering,
         )
+        if self.capture is not None:
+            sampling_params.capture = dict(self.capture)
+        return sampling_params
 
     @model_validator(mode="before")
     @classmethod
@@ -729,6 +803,14 @@ class CompletionResponse(OpenAIBaseModel):
         default=None, description="ECTransfer parameters."
     )
     metrics: PerRequestMetrics | None = None
+    capture_results: dict[str, CaptureResultResponse] | None = Field(
+        default=None,
+        description=(
+            "Per-consumer capture results from the capture-consumer "
+            "framework. Keyed by consumer instance name. Omitted when no "
+            "consumer produced a result for this request."
+        ),
+    )
 
 
 class CompletionResponseStreamChoice(OpenAIBaseModel):

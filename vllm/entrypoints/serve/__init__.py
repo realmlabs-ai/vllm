@@ -39,6 +39,17 @@ def register_vllm_serve_api_routers(app: FastAPI):
 
     attach_tokenize_router(app)
 
+    from vllm.entrypoints.serve.steering.api_router import (
+        attach_router as attach_steering_router,
+    )
+
+    attach_steering_router(app)
+
+    from vllm.entrypoints.serve.steering.modules_router import (
+        attach_router as attach_steering_modules_router,
+    )
+
+    attach_steering_modules_router(app)
 
 def register_vllm_dev_api_routers(app: FastAPI):
     logger.warning(

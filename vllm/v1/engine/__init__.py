@@ -17,6 +17,7 @@ from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.outputs import RequestError
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
+from vllm.v1.capture.types import CaptureResult
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.metrics.stats import (
     PrefillStats,
@@ -301,6 +302,12 @@ class EngineCoreOutput(
 
     finish_reason: FinishReason | None = None
     stop_reason: int | str | None = None
+    # Per-request activation capture results, keyed by consumer name
+    # and populated on the step the request finalizes (for any finish
+    # reason).  Empty for every other step and for requests that never
+    # opted into activation capture.  The output processor threads
+    # this onto ``RequestOutput.capture_results``.
+    capture_results: dict[str, CaptureResult] = msgspec.field(default_factory=dict)
     events: list[EngineCoreEvent] | None = None
     kv_transfer_params: dict[str, Any] | None = None
     ec_transfer_params: dict[str, Any] | None = None
@@ -372,6 +379,12 @@ class EngineCoreOutputs(
     timestamp: float = 0.0
 
     utility_output: UtilityOutput | None = None
+    # Capture results that finalized AFTER their request finished (writes are
+    # asynchronous). Keyed by request_id; routed by the output processor to
+    # ``capture_wait`` waiters since the per-request output stream is closed.
+    late_capture_results: dict[str, dict[str, CaptureResult]] = msgspec.field(
+        default_factory=dict
+    )
     finished_requests: set[str] | None = None
 
     # In DP case, used to signal that the current wave of requests

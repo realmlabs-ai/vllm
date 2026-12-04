@@ -238,6 +238,7 @@ def dispatch_cg_and_sync_dp(
     dp_rank: int,
     max_query_len: int | None = None,
     need_eager: bool = False,
+    capture_piecewise: bool = False,
     num_active_loras: int = 0,
     parallel_config: ParallelConfig | None = None,
     allow_ubatching: bool = False,
@@ -290,6 +291,43 @@ def dispatch_cg_and_sync_dp(
         dispatch to reuse. It is None when `dp_size` is 1 or no rank has work.
 
     """
+    # Capture-aware piecewise fallback (fork, 2b8a9670a7): a per-request capture
+    # would otherwise force the whole step eager (need_eager). Instead, replay the
+    # piecewise cudagraph and let the model break only at the capture split op. If
+    # no piecewise descriptor matches this shape, fall through to eager.
+    # REPLAY: re-expressed on upstream's DPSyncState API (#56888/#62784/#63483);
+    # a reused ``dp_sync_state`` takes precedence (the target already agreed it).
+    if (
+        need_eager
+        and capture_piecewise
+        and cudagraph_manager is not None
+        and dp_sync_state is None
+    ):
+        pw_desc = cudagraph_manager.dispatch_piecewise(
+            num_reqs,
+            num_tokens,
+            uniform_token_count,
+            num_active_loras=num_active_loras,
+        )
+        if pw_desc is not None:
+            if dp_size == 1:
+                return pw_desc, None
+            return sync_cudagraph_and_dp_padding(
+                cudagraph_manager,
+                pw_desc,
+                num_tokens,
+                num_reqs,
+                uniform_token_count,
+                dp_size,
+                dp_rank,
+                max_query_len=max_query_len,
+                parallel_config=parallel_config,
+                num_active_loras=num_active_loras,
+                allow_ubatching=False,
+                uniform_decode=uniform_decode,
+                allow_skip_drafts=allow_skip_drafts,
+            )
+
     reuse_eager = dp_sync_state is not None and dp_sync_state.eager
 
     if need_eager or reuse_eager:

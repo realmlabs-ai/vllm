@@ -56,6 +56,24 @@ class NewRequestData:
     # DeepSeek-V4.1 only: SWA bounded replay; see Request.replay_start.
     replay_start: int = 0
 
+    # The original client-supplied request id (the id the API returned).
+    # ``req_id`` is the vLLM-internal id; this carries the client id so the
+    # worker (e.g. capture) can surface it for attribution. Optional/None-safe.
+    client_request_id: str | None = None
+
+    # Per-request steering config hashes (0 = no per-request steering)
+    prefill_steering_config_hash: int = 0
+    decode_steering_config_hash: int = 0
+
+    # Capture activation-store write-through (None unless the request
+    # carries a capture spec): the request's prompt block hashes and the
+    # granularity they were computed at. Lets the worker content-address
+    # captured prompt residuals into the activation store. The hash block
+    # size travels with the hashes because it can differ from the
+    # scheduler's KV block size (hybrid / context-parallel configs).
+    capture_block_hashes: list[bytes] | None = None
+    capture_hash_block_size: int = 0
+
     @classmethod
     def from_request(
         cls,
@@ -63,7 +81,11 @@ class NewRequestData:
         block_ids: tuple[list[int], ...],
         prefill_token_ids: list[int],
         uses_mrope: bool = False,
+        hash_block_size: int = 0,
     ) -> "NewRequestData":
+        has_capture = request.sampling_params is not None and bool(
+            request.sampling_params.capture
+        )
         return cls(
             req_id=request.request_id,
             prompt_token_ids=request.prompt_token_ids,
@@ -79,8 +101,13 @@ class NewRequestData:
             lora_request=request.lora_request,
             prompt_embeds=request.prompt_embeds,
             prompt_is_token_ids=request.prompt_is_token_ids,
+            client_request_id=request.external_req_id,
+            prefill_steering_config_hash=request.prefill_steering_config_hash,
+            decode_steering_config_hash=request.decode_steering_config_hash,
             prefill_token_ids=prefill_token_ids,
             replay_start=request.replay_start,
+            capture_block_hashes=(list(request.block_hashes) if has_capture else None),
+            capture_hash_block_size=hash_block_size if has_capture else 0,
         )
 
     def __setstate__(self, state: dict) -> None:

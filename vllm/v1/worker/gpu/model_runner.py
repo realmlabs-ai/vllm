@@ -120,7 +120,10 @@ from vllm.v1.worker.gpu.attn_utils import (
     init_kv_cache,
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
+# REPLAY: upstream removed async_copy_to_gpu (#56888); the fork imported it but
+# never used it in this file.
 from vllm.v1.worker.gpu.buffer_utils import set_default_max_concurrency
+from vllm.v1.worker.gpu.capture_runner_mixin import CaptureRunnerMixin
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
@@ -191,6 +194,7 @@ from vllm.v1.worker.gpu.spec_decode.utils import (
     get_drafter_hidden_states,
 )
 from vllm.v1.worker.gpu.states import RequestState
+from vllm.v1.worker.gpu.steering_runner_mixin import SteeringRunnerMixin
 from vllm.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
 from vllm.v1.worker.gpu.ubatch_utils import (
     UBatchRunner,
@@ -209,7 +213,7 @@ from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 logger = init_logger(__name__)
 
 
-class GPUModelRunner(LoRAModelRunnerMixin):
+class GPUModelRunner(LoRAModelRunnerMixin, CaptureRunnerMixin, SteeringRunnerMixin):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
@@ -605,6 +609,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         get_offloader().post_init()
+
+        # Activation-capture control plane. The data-plane hooks already live in
+        # the loaded model; this installs the managers/gate/store that drive them.
+        self._init_capture_state()
+        # Activation-steering control plane. Discovers steerable layers on the
+        # loaded model and builds the SteeringManager (no-op when disabled).
+        self._init_steering_state()
 
         if self.compilation_config.mode == CompilationMode.STOCK_TORCH_COMPILE:
             compile_model_with_stock_torch(self.model, self.vllm_config)
@@ -1290,9 +1301,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.pooling_runner.on_requests_finished(finished_req_ids)
         if self.speculator is not None and finished_req_ids:
             self.speculator.on_requests_finished(finished_req_ids)
+        # Finalize capture only for genuinely finished requests; preempted
+        # requests resume later and must not have their capture closed.
+        if self._capture_feature_enabled:
+            for req_id in finished_req_ids:
+                self._capture_finish_request(req_id)
         preempted_req_ids = scheduler_output.preempted_req_ids
         if preempted_req_ids:
             finished_req_ids = finished_req_ids.union(preempted_req_ids)
+        # Release steering configs for finished AND preempted requests; a
+        # resumed request re-registers a fresh prefill config via add_requests.
+        if self._steering_manager is not None:
+            self._steering_finish_requests(finished_req_ids)
+        # REPLAY: neuron steering (V1-only in the fork) ported to V2.
+        self._neuron_steering_finish_requests(finished_req_ids)
         # Sorted so every TP rank frees request slots in the same order.
         # Features like batch-sharded sampling derive rank request ownership
         # from the slot index.
@@ -1318,8 +1340,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
             # Streaming input update: request already exists from a prior
             # chunk. Remove old state so it can be cleanly re-added below
-            # with the updated prompt_token_ids and mm_features.
-            self._remove_request(req_id)
+            # with the updated prompt_token_ids and mm_features. The return
+            # value distinguishes a streaming re-add (request was still live)
+            # from a fresh admit / preemption resume (already gone) so the
+            # capture control plane can refresh stale registrations correctly.
+            was_present = self._remove_request(req_id)
 
             prompt_len = new_req_data.prompt_len
             sampling_params = new_req_data.sampling_params
@@ -1366,6 +1391,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.prompt_logprobs_worker.add_request(
                     req_id, req_index, new_req_data.sampling_params
                 )
+
+            # Register the request with the capture control plane (every rank
+            # registers with the gate; the capturer rank also registers with
+            # the manager). Runs on all PP ranks since capturer layers may live
+            # on any stage.
+            self._capture_add_request(new_req_data, was_present)
+            # Register the request's steering config (rank-local; deterministic
+            # across the TP/PP topology from the broadcast scheduler output).
+            self._steering_add_request(new_req_data)
+            # REPLAY: neuron steering (V1-only in the fork) ported to V2.
+            self._neuron_steering_add_request(new_req_data)
 
         if scheduler_output.scheduled_new_reqs:
             self.req_states.apply_staged_writes()
@@ -1878,6 +1914,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
+        capture_pending = False
         if not dummy_run:
             self.draft_tokens_handler.begin_step(scheduler_output)
             # Update the request states.
@@ -1902,6 +1939,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 return self._merge_ec_connector_no_forward(
                     scheduler_output, empty_output
                 )
+            # Rank-replicated force-eager decision: a per-request client capture
+            # spec uses a dynamic gather that cannot be recorded into a CUDA
+            # graph, so this step must run eager. Computed from scheduler_output
+            # (not InputBatch) because the batch descriptor is resolved below,
+            # before prepare_inputs runs.
+            capture_pending = self._capture_gate_decision(scheduler_output)
 
         # Get batch descriptor and sync across DP ranks.
         num_reqs = len(scheduler_output.num_scheduled_tokens)
@@ -1935,6 +1978,31 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        # Capture-aware piecewise fallback: when a per-request capture forces
+        # eager, prefer replaying the piecewise cudagraph (breaking only at the
+        # vllm::capture_residual split op) over running the whole step eager.
+        # Gated on ``piecewise_capture_fallback`` because it is only sound when
+        # the capture op was registered as a graph split point at config time
+        # (otherwise the dynamic gather would be recorded into a cudagraph
+        # segment). Also requires piecewise cudagraphs to actually be built;
+        # otherwise dispatch returns no piecewise descriptor and we fall back
+        # to eager.
+        capture_piecewise = (
+            capture_pending
+            and not is_profile
+            and not skip_compiled
+            and self._capture_piecewise_fallback_enabled
+            and self.cudagraph_manager is not None
+            and self.cudagraph_manager.cudagraph_mode.has_piecewise_cudagraphs()
+            # REPLAY: upstream's breakable CUDA graphs (default for Qwen3.5 on
+            # CUDA, which also forces CompilationMode.NONE) break only at ops
+            # wrapped with @eager_break_during_capture, not at torch.compile
+            # splitting_ops -- so vllm::capture_residual would be recorded into a
+            # graph segment. Fall back to whole-step eager there until the
+            # capture op is made a breakable-graph break point (REPLAY-TODO).
+            and not getattr(self.cudagraph_manager, "use_breakable_cg", False)
+        )
+
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -1943,7 +2011,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.dp_size,
             self.dp_rank,
             max_query_len=max_query_len,
-            need_eager=is_profile or skip_compiled,
+            need_eager=is_profile or skip_compiled or capture_pending,
+            capture_piecewise=capture_piecewise,
             num_active_loras=num_active_loras,
             parallel_config=self.parallel_config,
             allow_ubatching=(
@@ -1979,6 +2048,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.kv_cache_config,
                 self.req_states.num_computed_tokens.gpu,
             )
+
+            # Build the capture gather plan (capturer rank only) from the final
+            # batch layout; the in-forward capture_residual op populates it.
+            if self._capture_manager is not None:
+                self._capture_build_plan(input_batch)
+
+            # Populate steering tables + per-token index before the forward.
+            # The buffers are persistent, so a FULL cudagraph replay reads this
+            # step's values — no force-eager needed.
+            if self._steering_manager is not None:
+                self._update_steering_buffers_v2(scheduler_output, input_batch)
+            # REPLAY: neuron steering (V1-only in the fork) ported to V2.
+            self._update_neuron_steering_index_v2(scheduler_output, input_batch)
 
             if self.lora_config:
                 # Activate LoRA adapters.
@@ -2234,6 +2316,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         self.kv_connector.finish_forward()
 
+        # Dispatch the rows the in-forward capture op gathered this step. Runs
+        # on every PP stage (each capturer rank owns its stage's layers) and
+        # before non-last stages return their intermediate tensors below.
+        if self._capture_manager is not None:
+            self._finalize_capture_step()
+
         if self.is_last_pp_rank:
             if self.use_aux_hidden_state_outputs:
                 if self.pp_handler is not None:
@@ -2379,6 +2467,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             prompt_logprobs_dict=prompt_logprobs_dict,  # type: ignore[arg-type]
             prompt_token_id_logprobs_dict=prompt_token_id_logprobs_dict,
             cudagraph_stats=cudagraph_stats,
+            # Capture results finalized (off-thread) since the last step.
+            capture_results=self._drain_capture_results(),
         )
         pending_aux_output = None
         if self.aux_output_connector is not None:
