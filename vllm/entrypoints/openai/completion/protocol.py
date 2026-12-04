@@ -10,13 +10,6 @@ from pydantic import Field, model_validator
 
 import vllm.envs as envs
 from vllm.config import ModelConfig
-from vllm.config.steering_types import (
-    SteeringVectorSpecPacked,
-    unpack_steering_vectors,
-)
-from vllm.entrypoints.openai.chat_completion.protocol import (
-    CaptureResultResponse,
-)
 from vllm.entrypoints.generate.base.protocol import (
     PRIORITY_MAX,
     PRIORITY_MIN,
@@ -32,6 +25,9 @@ from vllm.entrypoints.generate.base.protocol import (
     validate_cache_salt,
     validate_structural_tag_response_format,
     validate_structured_outputs_structural_tag,
+)
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    CaptureResultResponse,
 )
 from vllm.entrypoints.openai.utils import validate_integer_input
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
@@ -322,43 +318,11 @@ class CompletionRequest(OpenAIBaseModel):
         ),
     )
 
-    # Per-request inline steering vectors in binary wire format.  Each entry
-    # is ``{dtype, shape, layer_indices, data: base64, scales?}`` — see
-    # ``vllm.config.steering_types.SteeringHookPacked``.  The packed form
-    # avoids the JSON parse + ``np.asarray(list_of_floats)`` overhead that
-    # dominates inline-request preprocessing on the API-server thread.
-    steering_vectors: SteeringVectorSpecPacked | None = Field(
-        default=None,
-        description="Per-request activation steering vectors keyed by hook "
-        "point name (pre_attn, post_attn, post_block). Each hook carries one "
-        "base64-encoded (num_layers, hidden_size) blob plus a sibling "
-        "layer_indices list (and optional per-row scales).",
-    )
-
-    prefill_steering_vectors: SteeringVectorSpecPacked | None = Field(
-        default=None,
-        description="Phase-specific steering vectors added to base during "
-        "prefill only. Same packed format as steering_vectors.",
-    )
-
-    decode_steering_vectors: SteeringVectorSpecPacked | None = Field(
-        default=None,
-        description="Phase-specific steering vectors added to base during "
-        "decode only. Same packed format as steering_vectors.",
-    )
-
     neuron_steering: str | None = Field(
         default=None,
         description="Neuron-steering spec '<reflect|amplify>:top<k>:<q>:<strength>:all' "
         "over the ranking the server was started with (--neuron-steering-ranking); "
         "applied at every token of this request. Unset: no neuron steering.",
-    )
-
-    steering_name: str | None = Field(
-        default=None,
-        description="Name of a pre-registered steering module. "
-        "When set, the named vectors are resolved and additively "
-        "composed with any inline steering vector fields.",
     )
 
     # --8<-- [end:completion-extra-params]
@@ -500,13 +464,6 @@ class CompletionRequest(OpenAIBaseModel):
             repetition_detection=self.repetition_detection,
             thinking_token_budget=self.thinking_token_budget,
             routed_experts_prompt_start=self.routed_experts_prompt_start,
-            steering_vectors=unpack_steering_vectors(self.steering_vectors),
-            prefill_steering_vectors=unpack_steering_vectors(
-                self.prefill_steering_vectors
-            ),
-            decode_steering_vectors=unpack_steering_vectors(
-                self.decode_steering_vectors
-            ),
             neuron_steering=self.neuron_steering,
         )
         if self.capture is not None:

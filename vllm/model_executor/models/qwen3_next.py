@@ -9,7 +9,6 @@ import torch
 from torch import nn
 from transformers import Qwen3NextConfig
 
-import vllm.model_executor.layers.steering  # noqa: F401  # registers custom op
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, ModelConfig, VllmConfig
 from vllm.distributed import (
@@ -41,7 +40,6 @@ from vllm.model_executor.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
-from vllm.model_executor.layers.activation_capture import maybe_capture_residual
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
@@ -60,15 +58,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8StaticTensorSym,
 )
 from vllm.model_executor.layers.rotary_embedding import MRotaryEmbedding, get_rope
-from vllm.model_executor.layers.steering import (
-    SteeringHookPoint,
-    apply_block_steering,
-    apply_layer_steering,
-    get_steering_buffer_config,
-    get_steering_buffer_dtype,
-    register_steering_buffers,
-    share_steering_index_across_layers,
-)
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -530,16 +519,6 @@ class Qwen3NextDecoderLayer(nn.Module):
 
         self.layer_type = layer_type
         self.layer_idx = extract_layer_index(prefix)
-        max_steering_tokens, max_steering_configs = get_steering_buffer_config(
-            vllm_config
-        )
-        register_steering_buffers(
-            self,
-            config.hidden_size,
-            max_steering_tokens=max_steering_tokens,
-            max_steering_configs=max_steering_configs,
-            dtype=get_steering_buffer_dtype(vllm_config),
-        )
 
         mlp_only_layers = (
             [] if not hasattr(config, "mlp_only_layers") else config.mlp_only_layers
@@ -624,7 +603,6 @@ class Qwen3NextDecoderLayer(nn.Module):
             hidden_states = self.input_layernorm(hidden_states)
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
-        residual = apply_layer_steering(self, residual, SteeringHookPoint.PRE_ATTN)
 
         if self.use_attn_reduce_scatter_for_moe:
             hidden_states = tensor_model_parallel_all_gather(hidden_states, 0)
@@ -660,12 +638,6 @@ class Qwen3NextDecoderLayer(nn.Module):
 
         # Fully Connected
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
-        residual = apply_layer_steering(self, residual, SteeringHookPoint.POST_ATTN)
-        # mlp_in is the normed MLP/MoE input (transcoder training tap).
-        # REPLAY-NOTE: under use_attn_reduce_scatter_for_moe (sequence parallel,
-        # upstream) hidden_states/residual are token-sharded here; the fork's
-        # capture/steering assumed full-token tensors. Unvalidated under SP.
-        maybe_capture_residual(hidden_states, self.layer_idx, "mlp_in")
         if self.use_attn_reduce_scatter_for_moe:
             hidden_states = self.mlp(
                 hidden_states,
@@ -688,10 +660,6 @@ class Qwen3NextDecoderLayer(nn.Module):
                     self.ffn_layer_scale.to(hidden_states.dtype) + 1
                 )
 
-        # mlp_out is the branch added to the residual stream (after the optional
-        # ffn layer-scale), so post_block == post_attn + mlp_out.
-        maybe_capture_residual(hidden_states, self.layer_idx, "mlp_out")
-        hidden_states, residual = apply_block_steering(self, hidden_states, residual)
         return hidden_states, residual
 
 
@@ -746,7 +714,6 @@ class Qwen3NextModel(nn.Module, EagleModelMixin):
             Qwen3NextSparseMoeBlock,
             enable_eplb=parallel_config.enable_eplb,
         )
-        share_steering_index_across_layers(self.layers)
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states", "residual"], config.hidden_size
         )
@@ -825,12 +792,6 @@ class Qwen3NextModel(nn.Module, EagleModelMixin):
             else:
                 hidden_states = tensor_model_parallel_all_gather(hidden_states, 0)
                 hidden_states = hidden_states[:full_num_tokens]
-        # Live tensor (feeds the LM head), so the capture op survives inductor DCE --
-        # unlike post_block's dead ``residual + hidden_states`` temporary.
-        # REPLAY: placed after upstream's SP all-gather so it sees full tokens.
-        maybe_capture_residual(
-            hidden_states, self.config.num_hidden_layers - 1, "post_norm"
-        )
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states

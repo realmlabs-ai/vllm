@@ -51,6 +51,8 @@ def _check_worker_profile_kwargs(worker_cls: str, kwargs: dict[str, int]) -> Non
             f"Worker class {worker_cls} does not support per-session profiling "
             f"overrides: {', '.join(unsupported)}"
         )
+
+
 class _CaptureAwareAggregator(KVOutputAggregator):
     """KV aggregator wrapper that also merges activation-capture results.
 
@@ -433,6 +435,7 @@ class Executor(ABC):
 
     def init_ec_output_aggregator(self) -> None:
         self.ec_output_aggregator = ECOutputAggregator()
+
     def _output_aggregator(self) -> KVOutputAggregator | None:
         """Aggregator for the per-step all-outputs reply path, or ``None``.
 

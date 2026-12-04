@@ -830,9 +830,7 @@ class OutputProcessor:
                         ev.set()
             # Bound the stash: clients that never collect must not leak.
             while len(self._late_capture_results) > 4096:
-                self._late_capture_results.pop(
-                    next(iter(self._late_capture_results))
-                )
+                self._late_capture_results.pop(next(iter(self._late_capture_results)))
 
         for output_idx, engine_core_output in enumerate(
             engine_core_outputs, first_output_idx

@@ -61,10 +61,6 @@ class NewRequestData:
     # worker (e.g. capture) can surface it for attribution. Optional/None-safe.
     client_request_id: str | None = None
 
-    # Per-request steering config hashes (0 = no per-request steering)
-    prefill_steering_config_hash: int = 0
-    decode_steering_config_hash: int = 0
-
     # Capture activation-store write-through (None unless the request
     # carries a capture spec): the request's prompt block hashes and the
     # granularity they were computed at. Lets the worker content-address
@@ -102,8 +98,6 @@ class NewRequestData:
             prompt_embeds=request.prompt_embeds,
             prompt_is_token_ids=request.prompt_is_token_ids,
             client_request_id=request.external_req_id,
-            prefill_steering_config_hash=request.prefill_steering_config_hash,
-            decode_steering_config_hash=request.decode_steering_config_hash,
             prefill_token_ids=prefill_token_ids,
             replay_start=request.replay_start,
             capture_block_hashes=(list(request.block_hashes) if has_capture else None),

@@ -10,9 +10,8 @@ framework. Responsibilities:
 - Expose ``torch.ops.vllm.capture_residual`` as a custom op registered
   via :func:`vllm.utils.torch_utils.direct_register_custom_op` plus an
   FX-friendly fake impl.
-- Expose :func:`maybe_capture_residual`, a ``None``-check gate that
-  :func:`vllm.model_executor.layers.steering.apply_layer_steering` calls
-  **before** adding the steering vector. Under ``torch.compile`` with
+- Expose :func:`maybe_capture_residual`, a ``None``-check gate that model
+  decoder layers call at each hook point. Under ``torch.compile`` with
   no active manager, the gate constant-folds and the custom op never
   enters the compiled graph (spec invariant 3).
 
@@ -46,7 +45,6 @@ _HOOK_NAME_TO_ID: dict[str, int] = {
     "pre_attn": 0,
     "post_attn": 1,
     "post_block": 2,
-    "mlp_in": 3,
     "mlp_out": 4,
     # Stack-final norm output, fired at ``layer_idx = num_hidden_layers - 1``: the only
     # tap outside a decoder layer. ``post_norm@(n-1) == HF hidden_states[n]``, which
@@ -96,10 +94,6 @@ def maybe_capture_residual(
 ) -> None:
     """Cold-path-free gate around the capture custom op.
 
-    Called from :func:`vllm.model_executor.layers.steering.apply_layer_steering`
-    **before** the steering op is applied so captures always read the
-    pristine residual stream.
-
     When no manager is installed (cold path / server started without
     any ``--capture-consumers``) this is a pure Python ``None``-check
     plus a dict lookup and returns early. Under ``torch.compile`` the
@@ -111,6 +105,21 @@ def maybe_capture_residual(
         return
     hook_id = _HOOK_NAME_TO_ID[hook_name]
     torch.ops.vllm.capture_residual(hidden_states, layer_idx, hook_id)
+
+
+def maybe_capture_post_block(
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor,
+    layer_idx: int,
+) -> None:
+    """Capture the block output (``residual + hidden_states``).
+
+    vLLM defers each branch-add into the next fused add+norm, so at the end of a
+    decoder layer ``residual`` does not yet include this layer's MLP output. The
+    sum is only computed when a manager is installed (static per process).
+    """
+    if _ACTIVE_CAPTURE_MANAGER is not None:
+        maybe_capture_residual(residual + hidden_states, layer_idx, "post_block")
 
 
 def _capture_residual_impl(

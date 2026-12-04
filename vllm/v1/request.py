@@ -6,7 +6,6 @@ import time
 from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -252,16 +251,6 @@ class Request:
         # from the first block they don't cover. Hidden from the cyclic GC: it
         # only holds bytes, one per block.
         self.block_hashes: list[BlockHash] = gc_untrack(block_hashes or [])
-        self.block_hash_prefill_steering_config_hash = self.prefill_steering_config_hash
-        self.block_hash_decode_steering_config_hash = self.decode_steering_config_hash
-        # REPLAY: frontend-precomputed hashes (upstream #63842, Rust frontend) do
-        # not fold in per-request steering hashes, so they are wrong for a
-        # steered request; drop them and let the (steering-aware) hasher rebuild.
-        if self.block_hashes and (
-            self.block_hash_prefill_steering_config_hash
-            or self.block_hash_decode_steering_config_hash
-        ):
-            self.block_hashes.clear()
         # Store the block hasher without binding self to avoid creating a
         # reference cycle (Request -> partial -> Request) that prevents
         # immediate garbage collection via reference counting.
@@ -338,35 +327,6 @@ class Request:
         )
         del self.block_hashes[num_valid_hashes:]
         self._prompt_embeds_per_block_hashes.clear()
-    def set_block_hash_steering_overrides(
-        self,
-        prefill_hash: int | None = None,
-        decode_hash: int | None = None,
-    ) -> None:
-        """Update the steering hashes used for block-hash generation.
-
-        Prefix-cache keys must track the effective steering applied when KV
-        blocks are produced. Scheduler-side capacity checks may temporarily
-        force a request onto the global fallback rows before the per-request
-        steering config can be registered, in which case APC should hash with
-        0 for that phase rather than the deferred per-request hash.
-        """
-        new_prefill_hash = (
-            self.prefill_steering_config_hash if prefill_hash is None else prefill_hash
-        )
-        new_decode_hash = (
-            self.decode_steering_config_hash if decode_hash is None else decode_hash
-        )
-        if (
-            self.block_hash_prefill_steering_config_hash == new_prefill_hash
-            and self.block_hash_decode_steering_config_hash == new_decode_hash
-        ):
-            return
-
-        self.block_hash_prefill_steering_config_hash = new_prefill_hash
-        self.block_hash_decode_steering_config_hash = new_decode_hash
-        self.block_hashes.clear()
-        self.update_block_hashes()
 
     @property
     def use_structured_output(self) -> bool:
@@ -404,40 +364,6 @@ class Request:
     @property
     def has_encoder_inputs(self) -> bool:
         return self.num_encoder_inputs > 0
-
-    @cached_property
-    def prefill_steering_config_hash(self) -> int:
-        """0 if no prefill steering, else deterministic hash of vectors.
-
-        Delegates to ``SamplingParams.prefill_steering_config_hash``, which is
-        itself ``@cached_property``. This means many requests sharing the same
-        ``SamplingParams`` instance only compute the hash once across the
-        entire batch, instead of once per request.
-        """
-        if self.sampling_params is None:
-            return 0
-        return self.sampling_params.prefill_steering_config_hash
-
-    @cached_property
-    def decode_steering_config_hash(self) -> int:
-        """0 if no decode steering, else deterministic hash of vectors.
-        See ``prefill_steering_config_hash``."""
-        if self.sampling_params is None:
-            return 0
-        return self.sampling_params.decode_steering_config_hash
-
-    def invalidate_steering_hashes(self) -> None:
-        """Clear cached steering hashes so they recompute from current
-        sampling_params.  Must be called whenever sampling_params is
-        replaced (e.g. streaming session updates)."""
-        self.__dict__.pop("prefill_steering_config_hash", None)
-        self.__dict__.pop("decode_steering_config_hash", None)
-
-    def get_skip_reading_prefix_cache(self) -> bool:
-        # REPLAY: upstream (#60960) replaced the boolean
-        # ``skip_reading_prefix_cache`` attribute with ``prefix_cache_hit_limit``
-        # (0 == skip reads). Kept as a thin compat shim for the fork's tests.
-        return self.get_prefix_cache_hit_limit() == 0
 
     def get_max_cache_hit_length(self, bound: int | None = None) -> int:
         """Longest prefix cache hit allowed, optionally tightened by bound."""

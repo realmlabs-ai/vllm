@@ -1970,6 +1970,7 @@ class EngineCoreProc(EngineCore):
         if records and (stats := self.scheduler.make_stats()) is not None:
             stats.iteration_records = records
             self.output_queue.put_nowait((0, EngineCoreOutputs(scheduler_stats=stats)))
+
     # Idle-loop drain cadence; reset to fast on any activity or emission
     # (see _process_input_queue).
     _capture_drain_timeout: float = 0.005

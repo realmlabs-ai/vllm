@@ -120,8 +120,6 @@ from vllm.v1.worker.gpu.attn_utils import (
     init_kv_cache,
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
-# REPLAY: upstream removed async_copy_to_gpu (#56888); the fork imported it but
-# never used it in this file.
 from vllm.v1.worker.gpu.buffer_utils import set_default_max_concurrency
 from vllm.v1.worker.gpu.capture_runner_mixin import CaptureRunnerMixin
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
@@ -162,6 +160,7 @@ from vllm.v1.worker.gpu.lora_utils import (
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
 from vllm.v1.worker.gpu.model_states import init_model_state
+from vllm.v1.worker.gpu.neuron_steering_runner_mixin import NeuronSteeringRunnerMixin
 from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
 from vllm.v1.worker.gpu.pp_utils import PPHandler
 from vllm.v1.worker.gpu.sample.batch_shard import (
@@ -194,7 +193,6 @@ from vllm.v1.worker.gpu.spec_decode.utils import (
     get_drafter_hidden_states,
 )
 from vllm.v1.worker.gpu.states import RequestState
-from vllm.v1.worker.gpu.steering_runner_mixin import SteeringRunnerMixin
 from vllm.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
 from vllm.v1.worker.gpu.ubatch_utils import (
     UBatchRunner,
@@ -213,7 +211,9 @@ from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 logger = init_logger(__name__)
 
 
-class GPUModelRunner(LoRAModelRunnerMixin, CaptureRunnerMixin, SteeringRunnerMixin):
+class GPUModelRunner(
+    LoRAModelRunnerMixin, CaptureRunnerMixin, NeuronSteeringRunnerMixin
+):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
@@ -613,9 +613,7 @@ class GPUModelRunner(LoRAModelRunnerMixin, CaptureRunnerMixin, SteeringRunnerMix
         # Activation-capture control plane. The data-plane hooks already live in
         # the loaded model; this installs the managers/gate/store that drive them.
         self._init_capture_state()
-        # Activation-steering control plane. Discovers steerable layers on the
-        # loaded model and builds the SteeringManager (no-op when disabled).
-        self._init_steering_state()
+        self._init_neuron_steering_state()
 
         if self.compilation_config.mode == CompilationMode.STOCK_TORCH_COMPILE:
             compile_model_with_stock_torch(self.model, self.vllm_config)
@@ -1309,11 +1307,6 @@ class GPUModelRunner(LoRAModelRunnerMixin, CaptureRunnerMixin, SteeringRunnerMix
         preempted_req_ids = scheduler_output.preempted_req_ids
         if preempted_req_ids:
             finished_req_ids = finished_req_ids.union(preempted_req_ids)
-        # Release steering configs for finished AND preempted requests; a
-        # resumed request re-registers a fresh prefill config via add_requests.
-        if self._steering_manager is not None:
-            self._steering_finish_requests(finished_req_ids)
-        # REPLAY: neuron steering (V1-only in the fork) ported to V2.
         self._neuron_steering_finish_requests(finished_req_ids)
         # Sorted so every TP rank frees request slots in the same order.
         # Features like batch-sharded sampling derive rank request ownership
@@ -1397,10 +1390,6 @@ class GPUModelRunner(LoRAModelRunnerMixin, CaptureRunnerMixin, SteeringRunnerMix
             # the manager). Runs on all PP ranks since capturer layers may live
             # on any stage.
             self._capture_add_request(new_req_data, was_present)
-            # Register the request's steering config (rank-local; deterministic
-            # across the TP/PP topology from the broadcast scheduler output).
-            self._steering_add_request(new_req_data)
-            # REPLAY: neuron steering (V1-only in the fork) ported to V2.
             self._neuron_steering_add_request(new_req_data)
 
         if scheduler_output.scheduled_new_reqs:
@@ -1978,31 +1967,6 @@ class GPUModelRunner(LoRAModelRunnerMixin, CaptureRunnerMixin, SteeringRunnerMix
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
-        # Capture-aware piecewise fallback: when a per-request capture forces
-        # eager, prefer replaying the piecewise cudagraph (breaking only at the
-        # vllm::capture_residual split op) over running the whole step eager.
-        # Gated on ``piecewise_capture_fallback`` because it is only sound when
-        # the capture op was registered as a graph split point at config time
-        # (otherwise the dynamic gather would be recorded into a cudagraph
-        # segment). Also requires piecewise cudagraphs to actually be built;
-        # otherwise dispatch returns no piecewise descriptor and we fall back
-        # to eager.
-        capture_piecewise = (
-            capture_pending
-            and not is_profile
-            and not skip_compiled
-            and self._capture_piecewise_fallback_enabled
-            and self.cudagraph_manager is not None
-            and self.cudagraph_manager.cudagraph_mode.has_piecewise_cudagraphs()
-            # REPLAY: upstream's breakable CUDA graphs (default for Qwen3.5 on
-            # CUDA, which also forces CompilationMode.NONE) break only at ops
-            # wrapped with @eager_break_during_capture, not at torch.compile
-            # splitting_ops -- so vllm::capture_residual would be recorded into a
-            # graph segment. Fall back to whole-step eager there until the
-            # capture op is made a breakable-graph break point (REPLAY-TODO).
-            and not getattr(self.cudagraph_manager, "use_breakable_cg", False)
-        )
-
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -2012,7 +1976,6 @@ class GPUModelRunner(LoRAModelRunnerMixin, CaptureRunnerMixin, SteeringRunnerMix
             self.dp_rank,
             max_query_len=max_query_len,
             need_eager=is_profile or skip_compiled or capture_pending,
-            capture_piecewise=capture_piecewise,
             num_active_loras=num_active_loras,
             parallel_config=self.parallel_config,
             allow_ubatching=(
@@ -2054,13 +2017,8 @@ class GPUModelRunner(LoRAModelRunnerMixin, CaptureRunnerMixin, SteeringRunnerMix
             if self._capture_manager is not None:
                 self._capture_build_plan(input_batch)
 
-            # Populate steering tables + per-token index before the forward.
-            # The buffers are persistent, so a FULL cudagraph replay reads this
-            # step's values — no force-eager needed.
-            if self._steering_manager is not None:
-                self._update_steering_buffers_v2(scheduler_output, input_batch)
-            # REPLAY: neuron steering (V1-only in the fork) ported to V2.
-            self._update_neuron_steering_index_v2(scheduler_output, input_batch)
+            # Persistent buffers: a FULL cudagraph replay reads this step's values.
+            self._update_neuron_steering_index(scheduler_output, input_batch)
 
             if self.lora_config:
                 # Activate LoRA adapters.

@@ -37,13 +37,16 @@ from transformers import (
     Qwen3_5TextConfig,
 )
 
-import vllm.model_executor.layers.steering  # noqa: F401  # registers custom op
 from vllm.config import MultiModalConfig, VllmConfig
 from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
+)
+from vllm.model_executor.layers.activation_capture import (
+    maybe_capture_post_block,
+    maybe_capture_residual,
 )
 from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
     flashinfer_trtllm_fused_allreduce_norm,
@@ -54,25 +57,7 @@ from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
     get_input_quant_key,
 )
-from vllm.model_executor.layers.activation_capture import (
-    get_active_capture_manager,
-    maybe_capture_residual,
-)
 from vllm.model_executor.layers.linear import LinearBase
-from vllm.model_executor.layers.neuron_steering import (
-    neuron_steering_config,
-    register_mlp_neuron_steering,
-    share_neuron_steering_index,
-)
-from vllm.model_executor.layers.steering import (
-    SteeringHookPoint,
-    apply_block_steering,
-    apply_layer_steering,
-    get_steering_buffer_config,
-    get_steering_buffer_dtype,
-    register_steering_buffers,
-    share_steering_index_across_layers,
-)
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
@@ -82,6 +67,11 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFuncCalculator,
     MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
+)
+from vllm.model_executor.layers.neuron_steering import (
+    neuron_steering_config,
+    register_mlp_neuron_steering,
+    share_neuron_steering_index,
 )
 from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
     nvfp4_weight_padding_bytes,
@@ -323,18 +313,6 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         self.use_attn_reduce_scatter_for_moe = (
             parallel_config.use_sequence_parallel_moe and is_moe_layer
         )
-        # REPLAY: steering buffers (fork qwen3_5/qwen3_next). This __init__ skips
-        # Qwen3NextDecoderLayer.__init__, so register them here too.
-        max_steering_tokens, max_steering_configs = get_steering_buffer_config(
-            vllm_config
-        )
-        register_steering_buffers(
-            self,
-            config.hidden_size,
-            max_steering_tokens=max_steering_tokens,
-            max_steering_configs=max_steering_configs,
-            dtype=get_steering_buffer_dtype(vllm_config),
-        )
         # Defer row-parallel all-reduces to the following norm
         # (deepseek_v32 pattern); exclude PP and SP.
         self.use_fused_allreduce_norm = (
@@ -472,11 +450,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
             in_proj,
             write_y=is_gdn,
         )
-        # REPLAY: pre_attn = full residual stream entering the layer (the fused
-        # add+norm has already folded the previous branch, and absorbed its TP
-        # all-reduce, into `residual`). Steering edits `residual` after the norm,
-        # exactly like the fork's unfused qwen3_next path.
-        residual = apply_layer_steering(self, residual, SteeringHookPoint.PRE_ATTN)
+        maybe_capture_residual(residual, self.layer_idx, "pre_attn")
         if is_gdn:
             hidden_states = self.linear_attn.forward_cuda(
                 hidden_states, qkvz_input=in_proj_input
@@ -499,21 +473,12 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
 
         # The MoE router needs the unquantized activation.
         gate_up = self.mlp.gate_up_proj if isinstance(self.mlp, Qwen3NextMLP) else None
-        capturing = get_active_capture_manager() is not None
         mlp_input, hidden_states, residual = (
             self.post_attention_layernorm.forward_fused(
-                # REPLAY: with a quantized gate_up the norm returns only the
-                # quantized activation; ask for the bf16 copy too so mlp_in can
-                # be captured. Static per process (capture manager is fixed).
-                hidden_states,
-                residual,
-                gate_up,
-                write_y=capturing,
+                hidden_states, residual, gate_up
             )
         )
-        residual = apply_layer_steering(self, residual, SteeringHookPoint.POST_ATTN)
-        if hidden_states is not None:
-            maybe_capture_residual(hidden_states, self.layer_idx, "mlp_in")
+        maybe_capture_residual(residual, self.layer_idx, "post_attn")
         hidden_states = self.mlp(hidden_states if mlp_input is None else mlp_input)
 
         if self.layer_scale:
@@ -530,22 +495,8 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                     self.ffn_layer_scale.to(hidden_states.dtype) + 1
                 )
 
-        if capturing and self.mlp_output_is_partial:
-            # REPLAY: under the deferred TP all-reduce the MLP output is an
-            # un-reduced partial. mlp_out/post_block captures need the complete
-            # branch, so reduce a copy for capture only (one extra all-reduce per
-            # layer, only on capture-enabled TP>1 servers). Unvalidated (no GPU).
-            full = tensor_model_parallel_all_reduce(hidden_states.clone())
-            maybe_capture_residual(full, self.layer_idx, "mlp_out")
-            # post_block captures residual + full; steering still edits residual.
-            _, residual = apply_block_steering(self, full, residual)
-        else:
-            # mlp_out is the branch added to the residual stream (after the
-            # optional ffn layer-scale), so post_block == post_attn + mlp_out.
-            maybe_capture_residual(hidden_states, self.layer_idx, "mlp_out")
-            hidden_states, residual = apply_block_steering(
-                self, hidden_states, residual
-            )
+        maybe_capture_residual(hidden_states, self.layer_idx, "mlp_out")
+        maybe_capture_post_block(hidden_states, residual, self.layer_idx)
         return hidden_states, residual
 
 
@@ -599,7 +550,6 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers, get_layer, prefix=f"{prefix}.layers"
         )
-        share_steering_index_across_layers(self.layers)
         share_neuron_steering_index(
             [
                 getattr(layer, "mlp", None)
@@ -723,7 +673,6 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             else:
                 hidden_states = tensor_model_parallel_all_gather(hidden_states, 0)
                 hidden_states = hidden_states[:full_num_tokens]
-        # REPLAY: post_norm (fork qwen3_next), after the SP all-gather (full tokens).
         maybe_capture_residual(
             hidden_states, self.config.num_hidden_layers - 1, "post_norm"
         )

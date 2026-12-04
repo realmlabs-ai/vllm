@@ -10,7 +10,7 @@ many of the ranking's top neurons the token's request steers; 0 = none), ``q`` (
 index) and ``c`` (coefficient). For every token and every neuron of the layer::
 
     active = rank < k
-    h[n] <- h[n] + (c * active) * s * relu(s * (h[n] - theta[q]))
+    h[n] < -h[n] + (c * active) * s * relu(s * (h[n] - theta[q]))
 
 computed in float32 and cast back, matching the HF reference hooks. An inactive neuron or an
 unsteered token (``k = 0``, ``c = 0``) gets ``h + 0``: its value is written back unchanged.
@@ -41,21 +41,30 @@ def neuron_steering_config(vllm_config: VllmConfig) -> NeuronSteeringConfig | No
     return getattr(vllm_config, "neuron_steering_config", None)
 
 
-def build_layer_tables(cfg: NeuronSteeringConfig, layer_idx: int, intermediate_size: int):
+def build_layer_tables(
+    cfg: NeuronSteeringConfig, layer_idx: int, intermediate_size: int
+):
     """``(idx, s, rank, theta)`` CPU tables for the ranked neurons of one layer."""
     entries = cfg.layer_entries(layer_idx)
     for _rank, n, _s, _t in entries:
         if not 0 <= n < intermediate_size:
-            raise ValueError(f"neuron steering: layer {layer_idx}: neuron {n} out of range")
+            raise ValueError(
+                f"neuron steering: layer {layer_idx}: neuron {n} out of range"
+            )
     idx = torch.tensor([n for _, n, _, _ in entries], dtype=torch.long)
     s = torch.tensor([sj for _, _, sj, _ in entries], dtype=torch.float32)
     rank = torch.tensor([r for r, _, _, _ in entries], dtype=torch.long)
-    theta = torch.tensor([t for _, _, _, t in entries], dtype=torch.float32).T.contiguous()  # (101, K)
+    theta = torch.tensor(
+        [t for _, _, _, t in entries], dtype=torch.float32
+    ).T.contiguous()  # (101, K)
     return idx, s, rank, theta
 
 
 def register_mlp_neuron_steering(
-    mlp: nn.Module, cfg: NeuronSteeringConfig | None, layer_idx: int, intermediate_size: int
+    mlp: nn.Module,
+    cfg: NeuronSteeringConfig | None,
+    layer_idx: int,
+    intermediate_size: int,
 ) -> bool:
     """Attach the tables to ``mlp`` if the ranking has neurons in ``layer_idx``. Returns whether it did."""
     if cfg is None or layer_idx not in cfg.layers:
@@ -63,8 +72,12 @@ def register_mlp_neuron_steering(
     from vllm.distributed import get_tensor_model_parallel_world_size
 
     if get_tensor_model_parallel_world_size() != 1:
-        raise ValueError("neuron steering needs tensor_parallel_size == 1 (neuron ids index the full intermediate)")
-    for attr, t in zip(NSTEER_ATTRS, build_layer_tables(cfg, layer_idx, intermediate_size)):
+        raise ValueError(
+            "neuron steering needs tensor_parallel_size == 1 (neuron ids index the full intermediate)"
+        )
+    for attr, t in zip(
+        NSTEER_ATTRS, build_layer_tables(cfg, layer_idx, intermediate_size)
+    ):
         mlp.register_buffer(attr, t, persistent=False)
     return True
 
@@ -93,8 +106,14 @@ def maybe_apply_mlp_neuron_steering(mlp: nn.Module, x: torch.Tensor) -> torch.Te
     if not hasattr(mlp, NSTEER_TOKEN_ATTRS[0]):
         return x
     return torch.ops.vllm.apply_neuron_steering(
-        x, mlp.nsteer_idx, mlp.nsteer_s, mlp.nsteer_rank, mlp.nsteer_theta,
-        mlp.nsteer_k, mlp.nsteer_q, mlp.nsteer_c,
+        x,
+        mlp.nsteer_idx,
+        mlp.nsteer_s,
+        mlp.nsteer_rank,
+        mlp.nsteer_theta,
+        mlp.nsteer_k,
+        mlp.nsteer_q,
+        mlp.nsteer_c,
     )
 
 
@@ -109,8 +128,8 @@ def apply_neuron_steering(
     c: torch.Tensor,
 ) -> torch.Tensor:
     t = x.shape[0]
-    h = x.index_select(1, idx).float()                                   # (T, K)
-    coef = c[:t, None] * (rank[None, :] < k[:t, None])                   # (T, K)
+    h = x.index_select(1, idx).float()  # (T, K)
+    coef = c[:t, None] * (rank[None, :] < k[:t, None])  # (T, K)
     new = h + coef * s * torch.relu(s * (h - theta[q[:t]]))
     return x.index_copy(1, idx, new.to(x.dtype))
 

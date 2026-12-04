@@ -56,6 +56,7 @@ from vllm.config import (
     MambaConfig,
     ModelConfig,
     MultiModalConfig,
+    NeuronSteeringConfig,
     ObservabilityConfig,
     OffloadConfig,
     ParallelConfig,
@@ -65,8 +66,6 @@ from vllm.config import (
     ReasoningConfig,
     SchedulerConfig,
     SpeculativeConfig,
-    NeuronSteeringConfig,
-    SteeringConfig,
     StructuredOutputsConfig,
     UVAOffloadConfig,
     VllmConfig,
@@ -697,9 +696,6 @@ class EngineArgs:
     enable_mixed_moe_lora_format: bool = LoRAConfig.enable_mixed_moe_lora_format
     enable_moe_shared_loras: bool = LoRAConfig.enable_moe_shared_loras
     max_lora_cls_labels: int | None = LoRAConfig.max_lora_cls_labels
-    # Steering fields
-    enable_steering: bool = False
-    max_steering_configs: int = SteeringConfig.max_steering_configs
     neuron_steering_ranking: str | None = None
 
     # --capture-consumers is repeatable (action="append"); when unset the
@@ -717,9 +713,6 @@ class EngineArgs:
     capture_spill_dir: str | None = None
     capture_spill_max_bytes: int = 4 << 30
 
-    # Opt-in: replay the piecewise cudagraph on per-request capture steps
-    # (breaking only at the tapped op) instead of forcing the whole step eager.
-    capture_piecewise_fallback: bool = False
     # Graph-safe per-request capture allowlist: repeatable ``layer:hook`` keys
     # (e.g. --capture-graphsafe-key 12:post_block). ``layer`` and/or ``hook`` may
     # be ``all`` (``12:all`` = every standard hook at layer 12; ``all:post_block``
@@ -1787,17 +1780,6 @@ class EngineArgs:
             "'spill' degrades to 'block' (no loss).",
         )
         capture_consumers_group.add_argument(
-            "--capture-piecewise-fallback",
-            action="store_true",
-            help="On a per-request capture step, replay the piecewise cudagraph "
-            "and break only at the tapped capture op instead of forcing the whole "
-            "step eager. Makes the capture op a graph split point (a break at "
-            "every layer hook), so it adds host-side overhead on non-capturing "
-            "decode steps too; enable only for high client-capture-density "
-            "workloads. Requires piecewise cudagraphs (the default "
-            "FULL_AND_PIECEWISE/PIECEWISE modes).",
-        )
-        capture_consumers_group.add_argument(
             "--capture-graphsafe-key",
             dest="capture_graphsafe_keys",
             action="append",
@@ -1816,22 +1798,11 @@ class EngineArgs:
             "at startup.",
         )
 
-        # Steering related configs
-        steering_kwargs = get_kwargs(SteeringConfig)
-        steering_group = parser.add_argument_group(
-            title="SteeringConfig",
-            description=SteeringConfig.__doc__,
+        neuron_steering_group = parser.add_argument_group(
+            title="NeuronSteeringConfig",
+            description=NeuronSteeringConfig.__doc__,
         )
-        steering_group.add_argument(
-            "--enable-steering",
-            action=argparse.BooleanOptionalAction,
-            help="If True, enable per-request activation steering.",
-        )
-        steering_group.add_argument(
-            "--max-steering-configs",
-            **steering_kwargs["max_steering_configs"],
-        )
-        steering_group.add_argument(
+        neuron_steering_group.add_argument(
             "--neuron-steering-ranking",
             type=str,
             default=None,
@@ -2843,13 +2814,6 @@ class EngineArgs:
         diffusion_config = self.create_diffusion_config()
         watermark_config = self.create_watermark_config()
 
-        steering_config = (
-            SteeringConfig(
-                max_steering_configs=self.max_steering_configs,
-            )
-            if self.enable_steering
-            else None
-        )
         neuron_steering_config = (
             NeuronSteeringConfig.from_file(self.neuron_steering_ranking)
             if self.neuron_steering_ranking
@@ -3122,7 +3086,6 @@ class EngineArgs:
             self.capture_consumers_config_override is not None
             or self.capture_consumers
             or self.capture_graphsafe_keys
-            or self.capture_piecewise_fallback
         ):
             from vllm.v1.capture.config import (
                 CaptureConsumersConfig,
@@ -3199,10 +3162,6 @@ class EngineArgs:
                     and not capture_consumers_config.graphsafe_keys
                 ):
                     capture_consumers_config.graphsafe_keys = expanded_graphsafe_keys
-                # Likewise fold in the piecewise-fallback flag so the offline
-                # ``LLM`` path can enable it.
-                if self.capture_piecewise_fallback:
-                    capture_consumers_config.piecewise_capture_fallback = True
             elif consumer_specs:
                 capture_consumers_config = CaptureConsumersConfig(
                     consumers=consumer_specs,
@@ -3211,7 +3170,6 @@ class EngineArgs:
                     spill_dir=self.capture_spill_dir,
                     spill_max_bytes=self.capture_spill_max_bytes,
                     graphsafe_keys=expanded_graphsafe_keys,
-                    piecewise_capture_fallback=self.capture_piecewise_fallback,
                 )
 
         # Apply the activation-store budget to whichever config we ended up
@@ -3237,7 +3195,6 @@ class EngineArgs:
             kernel_config=kernel_config,
             lora_config=lora_config,
             capture_consumers_config=capture_consumers_config,
-            steering_config=steering_config,
             neuron_steering_config=neuron_steering_config,
             speculative_config=speculative_config,
             watermark_config=watermark_config,

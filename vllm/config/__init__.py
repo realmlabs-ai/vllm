@@ -32,6 +32,7 @@ from vllm.config.model import (
     try_match_architecture_defaults,
 )
 from vllm.config.multimodal import MultiModalConfig
+from vllm.config.neuron_steering import NeuronSteeringConfig
 from vllm.config.observability import ObservabilityConfig
 from vllm.config.offload import (
     OffloadBackend,
@@ -46,8 +47,6 @@ from vllm.config.reasoning import ReasoningConfig
 from vllm.config.scheduler import SchedulerConfig
 from vllm.config.speculative import SpeculativeConfig
 from vllm.config.speech_to_text import SpeechToTextConfig, SpeechToTextParams
-from vllm.config.neuron_steering import NeuronSteeringConfig
-from vllm.config.steering import SteeringConfig
 from vllm.config.structured_outputs import StructuredOutputsConfig
 from vllm.config.utils import (
     ConfigType,
@@ -142,8 +141,6 @@ __all__ = [
     # From vllm.config.speech_to_text
     "SpeechToTextConfig",
     "SpeechToTextParams",
-    # From vllm.config.steering
-    "SteeringConfig",
     # From vllm.config.neuron_steering
     "NeuronSteeringConfig",
     # From vllm.config.structured_outputs

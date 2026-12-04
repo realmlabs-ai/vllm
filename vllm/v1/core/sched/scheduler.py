@@ -118,7 +118,6 @@ class Scheduler(SchedulerInterface):
         self.cache_config = vllm_config.cache_config
         self.lora_config = vllm_config.lora_config
         self.model_uses_mrope = vllm_config.model_config.uses_mrope
-        self.steering_config = vllm_config.steering_config
         self.kv_cache_config = kv_cache_config
         self.kv_events_config = vllm_config.kv_events_config
         self.ec_events_config = vllm_config.ec_events_config
@@ -739,23 +738,6 @@ class Scheduler(SchedulerInterface):
             num_new_tokens -= self.num_prefill_lookahead - remaining
         return max(num_new_tokens, 0)
 
-    def _set_request_block_hash_steering_overrides(
-        self,
-        request: Request,
-    ) -> None:
-        """Align APC steering keys with the request's per-request config.
-
-        With config-pool backpressure (see the admission check in
-        :meth:`schedule`), an admitted request always runs fully steered -- the
-        scheduler holds it in the waiting queue rather than running it unsteered
-        when the pool is full.  So its prefix-cache keys always reflect its real
-        steering config hashes; there is no capacity-driven fallback to row 0.
-        """
-        request.set_block_hash_steering_overrides(
-            prefill_hash=request.prefill_steering_config_hash,
-            decode_hash=request.decode_steering_config_hash,
-        )
-
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
@@ -1093,37 +1075,6 @@ class Scheduler(SchedulerInterface):
             )
             assert len(scheduled_loras) <= self.lora_config.max_loras
 
-        # Steering config-pool reservation (authoritative replica of the
-        # worker's SteeringManager row pool).  Track the union of reserved
-        # (hash, phase) rows across ALL running requests -- not just those
-        # scheduled this step -- because every running request continues to
-        # hold its worker rows regardless of whether it ran this step.
-        #
-        # A steered request reserves its DECODE row for its whole lifetime
-        # (held across the prefill->decode transition), so the worker's
-        # register_config at the transition can never overflow -- the row is
-        # already reserved.  Its PREFILL row is held only while it is actually
-        # prefilling.  This is exact for decode-only / prefill-only configs and
-        # conservative (one extra row during prefill) for requests that steer
-        # both phases; steering rows are cheap, so the small over-reservation
-        # is preferable to a transition-time failure.  Capacity pressure is
-        # resolved by admission backpressure below: a request that asked for
-        # steering waits for a free row rather than running unsteered.
-        scheduled_steering_configs: set[tuple[int, str]] = set()
-        if self.steering_config:
-            for req in self.running:
-                if (
-                    req.num_computed_tokens < req.num_prompt_tokens
-                    and req.prefill_steering_config_hash != 0
-                ):
-                    scheduled_steering_configs.add(
-                        (req.prefill_steering_config_hash, "prefill")
-                    )
-                if req.decode_steering_config_hash != 0:
-                    scheduled_steering_configs.add(
-                        (req.decode_steering_config_hash, "decode")
-                    )
-
         # Next, schedule the WAITING requests.
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
             if self.cache_aware_window and not defer_prefills:
@@ -1209,38 +1160,6 @@ class Scheduler(SchedulerInterface):
                     # Scheduling would exceed max_loras, skip.
                     skip_request(request_queue)
                     continue
-
-                self._set_request_block_hash_steering_overrides(request)
-
-                # Steering config-pool capacity (backpressure).  A request
-                # reserves the rows it will need for its lifetime: its prefill
-                # row while prefilling AND its decode row (held through the
-                # transition).  If admitting those new rows would exceed the
-                # pool, hold the request in the waiting queue until a row frees
-                # -- it is never admitted to run unsteered, so a request that
-                # asked for steering always gets it.
-                if self.steering_config:
-                    new_hashes: set[tuple[int, str]] = set()
-                    starting_prefill = (
-                        request.num_computed_tokens < request.num_prompt_tokens
-                    )
-                    if starting_prefill and request.prefill_steering_config_hash != 0:
-                        new_hashes.add(
-                            (request.prefill_steering_config_hash, "prefill")
-                        )
-                    if request.decode_steering_config_hash != 0:
-                        new_hashes.add((request.decode_steering_config_hash, "decode"))
-                    if new_hashes:
-                        new_unique = new_hashes - scheduled_steering_configs
-                        if (
-                            len(scheduled_steering_configs) + len(new_unique)
-                            > self.steering_config.max_steering_configs
-                        ):
-                            # REPLAY: upstream turned step_skipped_waiting into
-                            # a deque driven by skip_request() (also records the
-                            # request in deferred_waiting); use the helper.
-                            skip_request(request_queue)
-                            continue
 
                 num_external_computed_tokens = 0
                 load_kv_async = False
@@ -1415,12 +1334,6 @@ class Scheduler(SchedulerInterface):
                     if self._ec_transfer_pending(request, effective_computed_tokens):
                         skip_request(request_queue)
                         continue
-
-                # Note: a full prefix-cache hit (request starts directly in
-                # decode) needs no separate capacity check here -- the admission
-                # gate above already reserved this request's decode row (it
-                # reserves the decode row for every steered request regardless
-                # of starting phase), so the row is guaranteed.
 
                 encoder_inputs_to_schedule = None
                 external_load_encoder_input = []
@@ -1740,22 +1653,6 @@ class Scheduler(SchedulerInterface):
 
                 if self.lora_config and request.lora_request:
                     scheduled_loras.add(request.lora_request.lora_int_id)
-                if self.steering_config:
-                    # Reserve this request's rows so later requests in the same
-                    # step see them (mirrors the per-request reservation in the
-                    # running scan above): the prefill row while it is still
-                    # prefilling, and the decode row for its whole lifetime.
-                    if (
-                        num_computed_tokens < request.num_prompt_tokens
-                        and request.prefill_steering_config_hash != 0
-                    ):
-                        scheduled_steering_configs.add(
-                            (request.prefill_steering_config_hash, "prefill")
-                        )
-                    if request.decode_steering_config_hash != 0:
-                        scheduled_steering_configs.add(
-                            (request.decode_steering_config_hash, "decode")
-                        )
                 req_to_new_blocks[request_id] = self.kv_cache_manager.get_blocks(
                     request_id
                 )
@@ -1826,10 +1723,6 @@ class Scheduler(SchedulerInterface):
         )
 
         # Construct the scheduler output.
-        # REPLAY: Model Runner V1 was removed upstream (#63373); the v2-only
-        # path sends prefill_token_ids for every new request, so the fork's
-        # v1/v2 split collapses to upstream's form plus the capture
-        # ``hash_block_size`` forward.
         new_reqs_data = [
             NewRequestData.from_request(
                 req,
@@ -2127,29 +2020,12 @@ class Scheduler(SchedulerInterface):
 
         session._all_token_ids.extend(update.prompt_token_ids or ())
         session.prompt_token_ids.extend(update.prompt_token_ids or ())
-        # Swap sampling_params *before* recomputing block hashes so that
-        # steering-config hashes embedded in block keys reflect the new
-        # steering configuration, not the stale cached values.
-        session.sampling_params = update.sampling_params
-        session.invalidate_steering_hashes()
-        # Update prompt length before recomputing block hashes so newly
-        # appended prompt tokens are still classified as prompt-phase
-        # tokens by steering-aware cache-key generation.
-        session.num_prompt_tokens = len(session.prompt_token_ids)
-        # Streaming continuation changes both the steering config and the
-        # prompt/decode boundary, so the entire APC hash chain must be rebuilt.
-        session.block_hash_prefill_steering_config_hash = (
-            session.prefill_steering_config_hash
-        )
-        session.block_hash_decode_steering_config_hash = (
-            session.decode_steering_config_hash
-        )
-        session.block_hashes.clear()
+        # Update block hashes for the new tokens.
         session.update_block_hashes()
-        # REPLAY: upstream #60960 replaced skip_reading_prefix_cache with
-        # prefix_cache_hit_limit.
-        session.prefix_cache_hit_limit = session.get_prefix_cache_hit_limit()
+        session.num_prompt_tokens = len(session.prompt_token_ids)
         session.arrival_time = update.arrival_time
+        session.sampling_params = update.sampling_params
+        session.prefix_cache_hit_limit = session.get_prefix_cache_hit_limit()
         session.max_tokens = update.max_tokens
         if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             self.num_waiting_for_streaming_input -= 1
@@ -3410,9 +3286,7 @@ class Scheduler(SchedulerInterface):
                 and request.sampling_params is not None
                 and request.sampling_params.capture
             ):
-                self._capture_client_index[request.request_id] = (
-                    request.client_index
-                )
+                self._capture_client_index[request.request_id] = request.client_index
                 # Backstop bound (FIFO): drop the oldest entry if results were
                 # delivered in-band and never late-popped. Late results arrive
                 # within seconds, so live entries are never evicted in practice.

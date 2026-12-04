@@ -10,7 +10,7 @@ and 101 activation percentiles ``qA``. A request steers with a spec string::
 
 which rewrites the top ``k`` neurons of the ranking at every token of that request::
 
-    h <- h + c * s * relu(s * (h - theta))
+    h < -h + c * s * relu(s * (h - theta))
 
 with ``theta = qA[j][round(100 q)]`` if ``s > 0`` else ``qA[j][100 - round(100 q)]``, and
 ``c = -(1 + strength)`` (reflect: away from the behaviour) or ``c = strength`` (amplify: toward).
@@ -37,7 +37,9 @@ from pydantic import ConfigDict, Field
 from vllm.config.utils import config
 from vllm.utils.hashing import safe_hash
 
-SPEC_RE = re.compile(r"(reflect|amplify):top(\d+):(\d+(?:\.\d+)?|\.\d+):(\d+(?:\.\d+)?|\.\d+):all")
+SPEC_RE = re.compile(
+    r"(reflect|amplify):top(\d+):(\d+(?:\.\d+)?|\.\d+):(\d+(?:\.\d+)?|\.\d+):all"
+)
 NUM_PERCENTILES = 101
 
 
@@ -46,13 +48,23 @@ def _validate(doc: Any) -> tuple[list[tuple[int, int]], list[float], list[list[f
         raise ValueError("neuron steering: the ranking file must be a JSON object")
     neurons, s, qa = doc.get("neurons"), doc.get("s"), doc.get("qA")
     if not isinstance(neurons, list) or not neurons:
-        raise ValueError("neuron steering: 'neurons' must be a non-empty list of [layer, neuron]")
-    if not isinstance(s, list) or not isinstance(qa, list) or not len(neurons) == len(s) == len(qa):
-        raise ValueError("neuron steering: 'neurons', 's' and 'qA' must be lists of the same length")
+        raise ValueError(
+            "neuron steering: 'neurons' must be a non-empty list of [layer, neuron]"
+        )
+    if (
+        not isinstance(s, list)
+        or not isinstance(qa, list)
+        or not len(neurons) == len(s) == len(qa)
+    ):
+        raise ValueError(
+            "neuron steering: 'neurons', 's' and 'qA' must be lists of the same length"
+        )
     out_n: list[tuple[int, int]] = []
     for e in neurons:
         if not isinstance(e, list) or len(e) != 2:
-            raise ValueError("neuron steering: each entry of 'neurons' is [layer, neuron]")
+            raise ValueError(
+                "neuron steering: each entry of 'neurons' is [layer, neuron]"
+            )
         out_n.append((int(e[0]), int(e[1])))
     if len(set(out_n)) != len(out_n):
         raise ValueError("neuron steering: a neuron appears twice in the ranking")
@@ -62,7 +74,9 @@ def _validate(doc: Any) -> tuple[list[tuple[int, int]], list[float], list[list[f
     out_q: list[list[float]] = []
     for row in qa:
         if not isinstance(row, list) or len(row) != NUM_PERCENTILES:
-            raise ValueError(f"neuron steering: every 'qA' row needs {NUM_PERCENTILES} percentiles")
+            raise ValueError(
+                f"neuron steering: every 'qA' row needs {NUM_PERCENTILES} percentiles"
+            )
         vals = [float(v) for v in row]
         if not all(math.isfinite(v) for v in vals):
             raise ValueError("neuron steering: 'qA' values must be finite")
@@ -113,9 +127,16 @@ class NeuronSteeringConfig:
             raise ValueError(
                 f"neuron_steering {spec!r}: expected '<reflect|amplify>:top<k>:<q>:<strength>:all'"
             )
-        fam, k, q, strength = m.group(1), int(m.group(2)), float(m.group(3)), float(m.group(4))
+        fam, k, q, strength = (
+            m.group(1),
+            int(m.group(2)),
+            float(m.group(3)),
+            float(m.group(4)),
+        )
         if not 1 <= k <= len(self.neurons):
-            raise ValueError(f"neuron_steering {spec!r}: k must be 1..{len(self.neurons)}")
+            raise ValueError(
+                f"neuron_steering {spec!r}: k must be 1..{len(self.neurons)}"
+            )
         if not 0.0 <= q <= 1.0:
             raise ValueError(f"neuron_steering {spec!r}: q must be in [0, 1]")
         if not math.isfinite(strength):
