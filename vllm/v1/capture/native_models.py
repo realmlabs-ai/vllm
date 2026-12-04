@@ -1,24 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Route architectures back to vLLM-native modelling code that carries the
-capture/steering taps.
+capture taps.
 
-REPLAY (capture-on-upstream-ad1b88ff): upstream moved ``LlamaForCausalLM`` to
-the Transformers modelling backend (#66547, 0108707434, 2026-11-17). The
-Transformers backend runs the HF decoder layers, which have no
-``apply_layer_steering`` / ``maybe_capture_residual`` call sites, so capture
-and steering silently do nothing for Llama there. ``llama.py`` still exists
-upstream (other models subclass it) and still has the fork's taps, so we
-re-register it.
+Upstream serves ``LlamaForCausalLM`` through the Transformers modelling backend
+(#66547). That backend runs the HF decoder layers, which have no
+``maybe_capture_residual`` call sites, so capture silently does nothing for Llama
+there. ``llama.py`` still exists upstream (other models subclass it) and carries
+the taps, so ``register`` points the Llama architectures back at it.
 
 ``ModelRegistry.register_model`` overwrites the built-in entry (it logs a
-warning). Wire this as a general plugin so it runs in every process::
-
-    [project.entry-points."vllm.general_plugins"]
-    capture_native_models = "vllm.v1.capture.native_models:register"
-
-It is a no-op unless ``VLLM_CAPTURE_NATIVE_LLAMA`` is unset or truthy, so it
-can be disabled without uninstalling.
+warning). ``register`` runs as the ``capture_native_models`` entry point of the
+``vllm.general_plugins`` group, so it applies in every process. It is a no-op when
+``VLLM_CAPTURE_NATIVE_LLAMA`` is ``0``/``false``.
 """
 
 from __future__ import annotations
