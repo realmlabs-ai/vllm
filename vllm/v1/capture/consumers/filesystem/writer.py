@@ -221,11 +221,9 @@ class ActivationWriter:
         self._atomic = atomic_publish
         # Merge consecutive same-key ``WriteTask``s already queued on a
         # worker into a single vectored ``os.writev``, up to this many
-        # bytes. With the ``packed`` layout a request's many small
-        # per-(step,layer,hook) appends all share one writer key, so
-        # coalescing turns hundreds of tiny ~16 KB writes into a few
-        # large ones — the throughput lever once per-file finalize is
-        # already amortized. 0 disables (one ``os.write`` per chunk).
+        # bytes. A request's per-step appends to one
+        # file share one writer key, so coalescing turns many tiny writes
+        # into a few large ones. 0 disables (one ``os.write`` per chunk).
         self._coalesce_max_bytes = coalesce_max_bytes
 
         self._queues: list[queue.Queue[Any]] = [

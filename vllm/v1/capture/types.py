@@ -46,7 +46,6 @@ HookName = Literal[
     "pre_attn",
     "post_attn",
     "post_block",
-    "mlp_in",
     "mlp_out",
     # Stack-final norm output, fired at layer ``num_hidden_layers - 1``:
     # post-final-RMSNorm == HF's last ``hidden_states`` entry.

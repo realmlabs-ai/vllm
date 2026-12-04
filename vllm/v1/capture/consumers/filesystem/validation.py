@@ -60,13 +60,6 @@ if TYPE_CHECKING:
 # steering grows a new hook point, this tuple must be updated in
 # lockstep.
 #
-# ``mlp_in`` / ``mlp_out`` are reserved in the hook-id table
-# (``activation_capture.py``) and ``HookName`` but are not yet wired into
-# any model forward, so a request for them would pass validation and then
-# produce an empty, zero-byte capture. Keep them out of the accepted set
-# so admission rejects them until they are wired; re-add here once
-# implemented.
-#
 # ``post_norm`` IS wired (llama / qwen2 / qwen3_next stack forwards) but fires
 # only at ``layer_idx = num_hidden_layers - 1`` -- it taps the stack-final norm,
 # not a per-layer point. Requesting it at any other layer captures nothing.
@@ -383,20 +376,8 @@ def validate_filesystem_request(
     # 1. Structural validation.
     _structural_validate(raw)
 
-    # 2. Parallelism. The residual hooks captured today (pre_attn /
-    # post_attn / post_block) read the residual stream after the
-    # tensor-parallel all-reduce / MoE combine, so it is replicated and
-    # full-width across the TP and EP planes; data parallelism partitions
-    # requests across independent engine cores. All four axes are
-    # therefore supported: TP rank 0 of each pipeline stage captures that
-    # stage's (global-indexed) layers to the shared mount, and the engine
-    # merges the per-stage results. No accept/reject branch on TP / PP /
-    # EP / DP size is needed here.
-    #
-    # Phase 4 (sharded-activation capture: MLP intermediate / per-expert
-    # outputs) will reintroduce a rejection *for sharded hooks only*,
-    # since those tensors are partitioned across the TP / EP plane and
-    # need a gather. The residual hooks above remain unconditional.
+    # 2. Parallelism. Capture requires tensor_parallel_size ==
+    # pipeline_parallel_size == 1; this is enforced at engine-config time.
 
     # 3. Slug tag + request_id so we surface a clean error (rather
     # than failing much later on a filesystem write).

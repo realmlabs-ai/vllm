@@ -3153,6 +3153,12 @@ class EngineArgs:
                         dtype_bytes,
                     )
 
+            if self.tensor_parallel_size > 1 or self.pipeline_parallel_size > 1:
+                raise ValueError(
+                    "Capture consumers require tensor_parallel_size == 1 and "
+                    "pipeline_parallel_size == 1."
+                )
+
             if override_cfg is not None:
                 capture_consumers_config = override_cfg
                 # The programmatic override builds the config without graphsafe
