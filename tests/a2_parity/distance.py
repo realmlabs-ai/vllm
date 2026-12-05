@@ -22,6 +22,6 @@ def rel_fro(cand: np.ndarray, ref: np.ndarray) -> float:
 
 def cos_p1(cand: np.ndarray, ref: np.ndarray) -> float:
     """First percentile of the per-token cosine."""
-    num = (cand * ref).sum(-1)
     den = np.linalg.norm(cand, axis=-1) * np.linalg.norm(ref, axis=-1)
-    return float(np.percentile(num / den, 1))
+    keep = den > 0  # all-zero rows are counted by the zero-row checks, not here
+    return float(np.percentile(((cand * ref).sum(-1))[keep] / den[keep], 1))

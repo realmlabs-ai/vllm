@@ -16,6 +16,10 @@ import pytest
 
 from tests.a2_parity import env, matrix
 
+PROD_GRAPHSAFE = (
+    "17:pre_attn,20:pre_attn,21:pre_attn,31:post_norm,31:post_attn,31:mlp_out"
+)
+
 
 def pytest_addoption(parser):
     g = parser.getgroup("a2")
@@ -47,8 +51,8 @@ def pytest_addoption(parser):
     )
     g.addoption(
         "--a2-graphsafe-keys",
-        default="17:pre_attn",
-        help="comma list for --capture-graphsafe-key (as in prod; confirm with piotrm-mls)",
+        default=PROD_GRAPHSAFE,
+        help="comma list for --capture-graphsafe-key (prod passes these six)",
     )
     g.addoption(
         "--a2-batch-invariant",

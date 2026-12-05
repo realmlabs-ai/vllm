@@ -15,7 +15,7 @@ from tests.a2_parity.server import http_json
 from vllm.v1.capture.consumers.filesystem.reader import read_per_file
 
 TAPS = ("pre_attn", "post_attn", "mlp_out", "post_block")
-LAYERS = (0, 1, 16, 17, 31)  # Qwen3.5-9B has 32 layers
+LAYERS = (0, 1, 16, 17, 20, 21, 31)  # Qwen3.5-9B has 32 layers
 HOOKS = {**{t: list(LAYERS) for t in TAPS}, "post_norm": [31]}
 
 

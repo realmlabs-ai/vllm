@@ -149,54 +149,99 @@ def candidate_server(
         yield base
 
 
-def test_mixed_batch(candidate_server, recorder):
-    solo = [client.chat_tokens(candidate_server, p) for p in client.PROMPTS[:6]]
-    jobs = [{"prompt": client.PROMPTS[0], "spec": SPECS["reflect"]}]
-    jobs += [{"prompt": p} for p in client.PROMPTS[:6]] + [
-        {"prompt": client.PROMPTS[0]}
-    ] * 3
-    outs = client.chat_many(candidate_server, jobs)
-    unsteered = outs[1:]
-    expected = solo + [solo[0]] * 3
-    div = [client.first_divergence(a, b) for a, b in zip(unsteered, expected)]
-    recorder.add("S4", first_divergence=div, batch_size=len(jobs))
-    assert len(jobs) - 1 >= 8 and all(d is None for d in div), div
+def _unsteered_equal(request, base, jobs, steered_idx, solo, control_jobs):
+    """Unsteered outputs of a batch with steered requests, against the owner's two gates.
+
+    Batch-invariant mode: token-identical to solo runs. Default mode: identical to the
+    same batch with each steered request replaced by an unsteered copy of its prompt
+    (the control), so only the steering spec differs between the two runs.
+    """
+    outs = client.chat_many(base, jobs, workers=len(jobs))
+    ctrl = client.chat_many(base, control_jobs, workers=len(control_jobs))
+    keep = [i for i in range(len(jobs)) if i not in steered_idx]
+    vs_ctrl = [client.first_divergence(outs[i], ctrl[i]) for i in keep]
+    vs_solo = [client.first_divergence(outs[i], solo[jobs[i]["prompt"]]) for i in keep]
+    return vs_ctrl, vs_solo
+
+
+def test_mixed_batch(request, candidate_server, recorder):
+    """1 steered + >=8 unsteered; unsteered outputs unaffected by the steered neighbour."""
+    prompts = list(client.PROMPTS)
+    solo = {p: client.chat_tokens(candidate_server, p) for p in prompts}
+    jobs = [{"prompt": prompts[0], "spec": SPECS["reflect"]}]
+    jobs += [{"prompt": p} for p in prompts] + [{"prompt": prompts[0]}] * 3
+    control = [{"prompt": jobs[0]["prompt"]}] + jobs[1:]
+    vs_ctrl, vs_solo = _unsteered_equal(
+        request, candidate_server, jobs, {0}, solo, control
+    )
+    bi = bool(request.config.getoption("--a2-batch-invariant"))
+    recorder.add(
+        "S4",
+        batch_invariant=bi,
+        batch_size=len(jobs),
+        vs_control=vs_ctrl,
+        vs_solo=vs_solo,
+    )
+    assert len(jobs) - 1 >= 8
+    assert all(d is None for d in vs_ctrl), (
+        f"unsteered rows differ from the control batch: {vs_ctrl}"
+    )
+    if bi:
+        assert all(d is None for d in vs_solo), (
+            f"batch-invariant mode, not equal to solo: {vs_solo}"
+        )
 
 
 def test_preempt_resume(
-    server_env, candidate_python, qwen_snapshot, ranking_path, art_dir, recorder
+    request,
+    server_env,
+    candidate_python,
+    qwen_snapshot,
+    ranking_path,
+    art_dir,
+    recorder,
 ):
-    """Tiny KV pool forces preemption; resumed requests must match uncontended runs."""
+    """Tiny KV pool forces preemption with steered requests running alongside unsteered ones.
+
+    Unsteered requests (which may be preempted and resumed) must match the control run.
+    The metric counts preemptions across all requests; which one was preempted is not
+    exposed, so the check is that preemptions occurred and no unsteered output changed.
+    """
     args = _args(
         qwen_snapshot,
         ranking_path,
         "piecewise",
         ["--num-gpu-blocks-override", "160", "--max-num-seqs", "16"],
     )
+    spec = SPECS["amplify"]
+    prompts = list(client.PROMPTS)
     with serve(
         candidate_python, args, art_dir / "candidate_preempt.log", server_env
     ) as base:
-        spec = SPECS["amplify"]
-        solo = {
-            p: client.chat_tokens(base, p, spec=spec, max_tokens=256)
-            for p in client.PROMPTS
-        }
-        jobs = [
-            {"prompt": p, "spec": spec, "max_tokens": 256} for p in client.PROMPTS
-        ] * 4
-        outs = client.chat_many(base, jobs, workers=len(jobs))
-        div = [
-            client.first_divergence(o, solo[j["prompt"]]) for o, j in zip(outs, jobs)
-        ]
+        solo = {p: client.chat_tokens(base, p, max_tokens=256) for p in prompts}
+        jobs = [{"prompt": p, "max_tokens": 256} for p in prompts] * 3
+        jobs += [{"prompt": p, "spec": spec, "max_tokens": 256} for p in prompts] * 3
+        steered = set(range(len(prompts) * 3, len(jobs)))
+        control = [{"prompt": j["prompt"], "max_tokens": 256} for j in jobs]
+        vs_ctrl, vs_solo = _unsteered_equal(request, base, jobs, steered, solo, control)
         with urllib.request.urlopen(base + "/metrics") as r:
             text = r.read().decode()
-        pre = sum(
-            float(line.rsplit(" ", 1)[1])
-            for line in text.splitlines()
-            if line.startswith("vllm:num_preemptions_total")
+    pre = sum(
+        float(ln.rsplit(" ", 1)[1])
+        for ln in text.splitlines()
+        if ln.startswith("vllm:num_preemptions_total")
+    )
+    bi = bool(request.config.getoption("--a2-batch-invariant"))
+    recorder.add(
+        "S5", batch_invariant=bi, preemptions=pre, vs_control=vs_ctrl, vs_solo=vs_solo
+    )
+    assert pre > 0, (
+        "no preemption occurred: raise load or lower --num-gpu-blocks-override"
+    )
+    assert all(d is None for d in vs_ctrl), (
+        f"unsteered outputs differ from the control run: {vs_ctrl}"
+    )
+    if bi:
+        assert all(d is None for d in vs_solo), (
+            f"batch-invariant mode, not equal to solo: {vs_solo}"
         )
-        recorder.add("S5", first_divergence=div, preemptions=pre)
-        assert pre > 0, (
-            "no preemption occurred: increase load or lower --num-gpu-blocks-override"
-        )
-        assert all(d is None for d in div), div

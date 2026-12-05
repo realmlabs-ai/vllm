@@ -22,7 +22,7 @@ import numpy as np
 import pytest
 
 from tests.a2_parity import captures as cap
-from tests.a2_parity import client, fixtures
+from tests.a2_parity import client, fixtures, logparse
 from tests.a2_parity.distance import cos_p1, rel_fro
 from tests.a2_parity.server import http_json, serve
 
@@ -32,28 +32,14 @@ REL_FRO, COS_P1, HF_MARGIN_PP = 0.010, 0.999, 0.5
 
 
 def _args(snapshot, root, mode, store_gb=2.0, apc=True, seqs=8, extra=()):
-    cc = {
-        "eager": {"cudagraph_mode": "NONE"},
-        "graph": {"cudagraph_mode": "FULL_AND_PIECEWISE"},
-    }
+    """Prod passes no compilation flag: ``graph`` is the default mode, ``eager`` disables graphs."""
     return [
-        "--model",
-        snapshot,
-        "--served-model-name",
-        client.SERVED,
-        "--dtype",
-        "bfloat16",
-        "--max-num-seqs",
-        str(seqs),
-        "--capture-consumers",
-        f"filesystem:root={root}",
-        "--capture-activation-cache-gb",
-        str(store_gb),
-        "--compilation-config",
-        json.dumps(cc[mode]),
+        "--model", snapshot, "--served-model-name", client.SERVED, "--dtype", "bfloat16",
+        "--max-num-seqs", str(seqs), "--capture-consumers", f"filesystem:root={root}",
+        "--capture-activation-cache-gb", str(store_gb),
         "--enable-prefix-caching" if apc else "--no-enable-prefix-caching",
-        *extra,
-    ]
+        *(["--enforce-eager"] if mode == "eager" else []), *extra,
+    ]  # fmt: skip
 
 
 def metric(base: str, name: str) -> float:
@@ -77,6 +63,20 @@ def n_tokens(base: str, messages: list[dict]) -> int:
     )
     assert status == 200, out
     return int(out["count"])
+
+
+def token_ids(base: str, messages: list[dict]) -> list[int]:
+    status, out = http_json(
+        base + "/tokenize",
+        {
+            "model": client.SERVED,
+            "messages": messages,
+            "add_generation_prompt": True,
+            "chat_template_kwargs": {"enable_thinking": False},
+        },
+    )
+    assert status == 200, out
+    return list(out["tokens"])
 
 
 @pytest.fixture(scope="module")
@@ -131,13 +131,26 @@ def test_c1_tap_placement_vs_fork(eager_arms, recorder):
     assert not bad, f"bound exceeded; owner classification required: {bad}"
 
 
+def test_c1_post_block_equals_next_pre_attn(eager_arms, recorder):
+    """Exact in-candidate identity post_block@L == pre_attn@(L+1)."""
+    neq = []
+    for name in ("short", "long"):
+        rows = eager_arms["cand"][name].arrays
+        for layer in cap.LAYERS:
+            if (layer + 1, "pre_attn") in rows and not np.array_equal(
+                rows[(layer, "post_block")], rows[(layer + 1, "pre_attn")]
+            ):
+                neq.append((name, layer))
+    recorder.add("C1", post_block_eq_next_pre_attn_violations=neq)
+    assert not neq, neq
+
+
 def test_c1_distance_to_hf_no_worse_than_fork(
     eager_arms, qwen_snapshot, probes_dir, recorder
 ):
-    """post_block (hidden_states[L+1]) and post_norm (last hidden state) against HF.
+    """pre_attn@L vs hidden_states[L], post_block@L vs hidden_states[L+1], post_norm vs the last.
 
-    HF exposes only these two taps directly; pre_attn/post_attn/mlp_out are compared to
-    R-fork only (open question for the owner: an HF hook definition for those taps).
+    post_attn and mlp_out have no HF definition in MLS and are compared to R-fork only.
     """
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -158,54 +171,67 @@ def test_c1_distance_to_hf_no_worse_than_fork(
             return_tensors="pt",
         ).to("cuda")
         with torch.no_grad():
-            hs = hf(ids, output_hidden_states=True).hidden_states
-        for layer in (0, 1, 16, 17, 31):
-            ref = hs[layer + 1][0].float().cpu().numpy()
-            hook = "post_block"
+            hs = [
+                h[0].float().cpu().numpy()
+                for h in hf(ids, output_hidden_states=True).hidden_states
+            ]
+        want = {}
+        for layer in cap.LAYERS:
+            want[(layer, "pre_attn")] = hs[layer]
+            want[(layer, "post_block")] = hs[layer + 1]
+        want[(31, "post_norm")] = hs[-1]
+        for key, ref in want.items():
+            if key == (31, "post_block"):
+                continue  # HF's last hidden state is already normed
             d = {
-                a: rel_fro(eager_arms[a][name].arrays[(layer, hook)], ref)
+                a: rel_fro(eager_arms[a][name].arrays[key], ref)
                 for a in ("cand", "fork")
             }
-            res[f"{name}/{layer}_{hook}"] = d
-            if layer != 31 and (d["cand"] - d["fork"]) * 100 > HF_MARGIN_PP:
-                bad.append((name, layer, d))
+            res[f"{name}/{key[0]}_{key[1]}"] = d
+            if (d["cand"] - d["fork"]) * 100 > HF_MARGIN_PP:
+                bad.append((name, key, d))
     recorder.add("C1", vs_hf=res)
     assert not bad, f"candidate further from HF than R-fork + {HF_MARGIN_PP}pp: {bad}"
 
 
 def test_c2_graph_vs_eager(
-    server_env,
-    candidate_python,
-    qwen_snapshot,
-    root,
-    art_dir,
-    probes_dir,
-    graphsafe_flags,
-    eager_arms,
-    recorder,
-):
-    res, bad = {}, []
-    with serve(
-        candidate_python,
-        _args(qwen_snapshot, root, "graph", extra=graphsafe_flags),
-        art_dir / "c2_graph.log",
-        server_env,
-    ) as base:
-        for name in ("short", "long"):
-            g = cap.capture(
-                base,
-                root,
-                f"c2-{name}",
-                fixtures.f1(probes_dir, name),
-                salt=f"c2-{name}",
-            )
-            e = eager_arms["cand"][name]
-            for k in g.arrays:
-                r = rel_fro(g.arrays[k], e.arrays[k])
-                res[f"{name}/{k[0]}_{k[1]}"] = r
-                if r > REL_FRO:
-                    bad.append((name, k, r))
-    recorder.add("C2", rel_fro=res)
+    server_env, candidate_python, reference_python, qwen_snapshot, root, art_dir, probes_dir,
+    graphsafe_flags, eager_arms, recorder,
+):  # fmt: skip
+    """Default graphs vs eager on the candidate; graph mode and capture sizes equal R-fork's."""
+    res, bad, resolved = {}, [], {}
+    for arm, py in (("cand", candidate_python), ("fork", reference_python)):
+        log = art_dir / f"c2_graph_{arm}.log"
+        with serve(
+            py,
+            _args(qwen_snapshot, root, "graph", extra=graphsafe_flags),
+            log,
+            server_env,
+        ) as base:
+            if arm == "cand":
+                for name in ("short", "long"):
+                    g = cap.capture(
+                        base,
+                        root,
+                        f"c2-{name}",
+                        fixtures.f1(probes_dir, name),
+                        salt=f"c2-{name}",
+                    )
+                    e = eager_arms["cand"][name]
+                    for k in g.arrays:
+                        r = rel_fro(g.arrays[k], e.arrays[k])
+                        res[f"{name}/{k[0]}_{k[1]}"] = r
+                        if r > REL_FRO:
+                            bad.append((name, k, r))
+        resolved[arm] = {
+            "mode": logparse.resolved_graph_mode(log),
+            "sizes": logparse.capture_sizes(log),
+        }
+    recorder.add("C2", rel_fro=res, resolved=resolved)
+    assert resolved["cand"] == resolved["fork"], (
+        f"graph mode or capture sizes differ between arms: {resolved}"
+    )
+    assert resolved["cand"]["mode"] == "FULL_AND_PIECEWISE", resolved
     assert not bad, (
         f"graph vs eager above {REL_FRO}: owner classification required: {bad}"
     )
@@ -213,27 +239,30 @@ def test_c2_graph_vs_eager(
 
 @pytest.mark.a2_stop
 def test_c3_no_stale_or_empty_rows(
-    server_env,
-    candidate_python,
-    qwen_snapshot,
-    root,
-    art_dir,
-    probes_dir,
-    graphsafe_flags,
-    recorder,
-):
-    """F5 at concurrency 1,2,3,5,8 under graphs: exact bounds."""
+    server_env, candidate_python, qwen_snapshot, root, art_dir, probes_dir, graphsafe_flags, recorder
+):  # fmt: skip
+    """F5 at concurrency 1,2,3,5,8 under graphs: exact bounds.
+
+    A row repeating at the same position in another request is legitimate only when both
+    requests share every token up to and including that position.
+    """
     hooks = {"pre_attn": [17], "post_block": [16]}
     msgs = fixtures.f5_variants(probes_dir, 8)
-    seen: dict[bytes, set] = {}
-    viol = {"zero_rows": 0, "row_count": 0, "same_row_other_position": 0}
+    seen: dict[tuple, list[tuple[int, int]]] = {}
+    viol = {
+        "zero_rows": 0,
+        "row_count": 0,
+        "same_row_other_position": 0,
+        "same_position_other_prefix": 0,
+    }
+    run = 0
     with serve(
         candidate_python,
         _args(qwen_snapshot, root, "graph", seqs=8, extra=graphsafe_flags),
         art_dir / "c3.log",
         server_env,
     ) as base:
-        want = [n_tokens(base, m) for m in msgs]
+        toks = [token_ids(base, m) for m in msgs]
         for conc in (1, 2, 3, 5, 8):
             with ThreadPoolExecutor(conc) as ex:
                 got = list(
@@ -252,10 +281,16 @@ def test_c3_no_stale_or_empty_rows(
             for i, rows in enumerate(got):
                 for k, a in rows.arrays.items():
                     viol["zero_rows"] += cap.zero_rows(a)
-                    viol["row_count"] += int(a.shape[0] != want[i])
+                    viol["row_count"] += int(a.shape[0] != len(toks[i]))
                     for pos, row in enumerate(a):
-                        seen.setdefault((k, row.tobytes()), set()).add(pos)
-    viol["same_row_other_position"] = sum(len(p) > 1 for p in seen.values())
+                        seen.setdefault((k, row.tobytes()), []).append((i, pos))
+            run += 1
+    for occ in seen.values():
+        if len({pos for _, pos in occ}) > 1:
+            viol["same_row_other_position"] += 1
+        for (i, pa), (j, pb) in zip(occ, occ[1:]):
+            if pa == pb and i != j and toks[i][: pa + 1] != toks[j][: pb + 1]:
+                viol["same_position_other_prefix"] += 1
     recorder.add("C3", **viol)
     assert not any(viol.values()), viol
 
@@ -290,62 +325,64 @@ def test_c4_determinism(
     "apc,store_gb", [(True, 0.0), (True, 2.0), (False, 0.0), (False, 2.0)]
 )
 def test_c5_prefix_cache_and_store(
-    apc,
-    store_gb,
-    server_env,
-    candidate_python,
-    qwen_snapshot,
-    root,
-    art_dir,
-    probes_dir,
-    graphsafe_flags,
-    recorder,
-):
+    apc, store_gb, server_env, candidate_python, qwen_snapshot, root, art_dir, probes_dir, graphsafe_flags, recorder
+):  # fmt: skip
+    """Boundary from token ids: ``full`` = shared token prefix rounded down to the engine block size.
+
+    Store and prefix cache on: rows in ``[0:full)`` bit-identical to A's, B's prefix-cache hits
+    rise (the rows came from the cache), rows in ``[full:common)`` within 1.0%. Otherwise all
+    shared rows ``[0:common)`` within 1.0%. Coverage is complete in every combination.
+    """
     a_msgs, b_msgs = fixtures.f3_pair(probes_dir)
     hooks = {"post_block": [16], "pre_attn": [17]}
+    name = "vllm:prefix_cache_hits_total"
+    log = art_dir / f"c5_apc{int(apc)}_{store_gb}.log"
     with serve(
         candidate_python,
         _args(qwen_snapshot, root, "graph", store_gb, apc, extra=graphsafe_flags),
-        art_dir / f"c5_apc{int(apc)}_{store_gb}.log",
+        log,
         server_env,
     ) as base:
+        ta, tb = token_ids(base, a_msgs), token_ids(base, b_msgs)
         a = cap.capture(base, root, f"c5a-{apc}-{store_gb}", a_msgs, hooks)
+        h0 = metric(base, name)
         b = cap.capture(base, root, f"c5b-{apc}-{store_gb}", b_msgs, hooks)
-        want_b = n_tokens(base, b_msgs)
-    shared = (
-        min(len(a_msgs), len(b_msgs)) - 1
-    )  # messages in common; row prefix length below
-    lcp = next(
-        i
-        for i, (x, y) in enumerate(
-            zip(a.arrays[(16, "post_block")], b.arrays[(16, "post_block")])
-        )
-        if not np.array_equal(x, y)
+        hits = metric(base, name) - h0
+    common = next(
+        (i for i, (x, y) in enumerate(zip(ta, tb)) if x != y), min(len(ta), len(tb))
     )
+    bs = logparse.block_size(log)
+    full = common // bs * bs
+    assert full > 0, (
+        f"shared prefix ({common} tokens) is shorter than one block ({bs}); fix the fixture"
+    )
+    complete = all(v.shape[0] == len(tb) for v in b.arrays.values())
+    exact = apc and store_gb > 0
     res = {
-        "coverage_rows": {
-            f"{k[0]}_{k[1]}": int(v.shape[0]) for k, v in b.arrays.items()
-        },
-        "expected_rows": want_b,
-        "first_differing_row": lcp,
-        "shared_messages": shared,
+        "block_size": bs,
+        "common_tokens": common,
+        "full_shared": full,
+        "prefix_hits_on_B": hits,
     }
-    complete = all(v.shape[0] == want_b for v in b.arrays.values())
-    if apc and store_gb > 0:
-        res["shared_rows_bit_identical"] = bool(lcp > 0)
-    else:
-        res["rel_fro_shared"] = (
-            {
-                f"{k[0]}_{k[1]}": rel_fro(b.arrays[k][:lcp], a.arrays[k][:lcp])
-                for k in b.arrays
-            }
-            if lcp
-            else {}
+    if exact:
+        res["bit_identical_full_blocks"] = all(
+            np.array_equal(b.arrays[k][:full], a.arrays[k][:full]) for k in b.arrays
         )
+        res["rel_fro_after_boundary"] = {
+            f"{k[0]}_{k[1]}": rel_fro(b.arrays[k][full:common], a.arrays[k][full:common]) for k in b.arrays
+        } if common > full else {}  # fmt: skip
+    else:
+        res["rel_fro_shared"] = {
+            f"{k[0]}_{k[1]}": rel_fro(b.arrays[k][:common], a.arrays[k][:common])
+            for k in b.arrays
+        }
     recorder.add("C5", **{f"apc{int(apc)}_store{store_gb}": res})
     assert complete, "coverage incomplete"
-    assert lcp > 0, "no shared rows found between A and B"
-    if not (apc and store_gb > 0):
+    if exact:
+        assert hits > 0, "no prefix-cache hit on B: rows were not served from the cache"
+        assert res["bit_identical_full_blocks"], res
+        assert all(v <= REL_FRO for v in res["rel_fro_after_boundary"].values()), res
+    else:
         assert all(v <= REL_FRO for v in res["rel_fro_shared"].values()), res
 
 
@@ -462,7 +499,13 @@ def test_c12_durability_under_load(
         long_ok = cap.capture(
             base, root, "c12long", long_msgs, hooks, salt="long"
         ).arrays[(16, "post_block")]
-    misrouted = sum(rel_fro(g, s) > REL_FRO for g, s in zip(got, solo))
+    n = min(g.shape[0] for g in got + solo)
+    own = [rel_fro(g[:n], so[:n]) for g, so in zip(got, solo)]
+    # misrouted: closer to another request's solo rows than to its own (exact check)
+    misrouted = sum(
+        any(rel_fro(g[:n], solo[j][:n]) < own[i] for j in range(len(solo)) if j != i)
+        for i, g in enumerate(got)
+    )
     stray = [
         str(p)
         for p in Path(root).rglob("*")

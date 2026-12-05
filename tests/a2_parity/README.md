@@ -43,11 +43,16 @@ Exact cross-batch equality in the steering cases holds only with `VLLM_BATCH_INV
 GPU names and drivers, sha256 of the steering ranking/gate inputs, model snapshot file hashes, batch-invariant
 flag, and per-row results. Server logs are alongside. `c20_cand.json` records every `.so` hash.
 
-## Open items for the owners
+## Notes for the owners
 
-- Graph-safe keys (`--a2-graphsafe-keys`, default `17:pre_attn`) must match production: confirm with `piotrm-mls`.
-- HF reference exists only for `post_block`/`post_norm` (`hidden_states`); `pre_attn`/`post_attn`/`mlp_out` are
-  compared to R-fork only: HF hook definition needed.
-- The gate capture hook (`post_block`, layer 15, prompt position -5) must match what MLS reads.
-- The steering ranking is expected to be `steer_v2.json` with sha256 `fe8165cb...cbb`; the gate file is
-  not used by the engine-level cases (it is MLS-side).
+- Graph-safe keys default to the six prod keys (matrix page, C2); override with `--a2-graphsafe-keys`.
+- C1 compares `pre_attn@L` with HF `hidden_states[L]`, `post_block@L` with `hidden_states[L+1]` and `post_norm`
+  with the last hidden state; `post_attn`/`mlp_out` are compared to R-fork only (no MLS HF definition).
+- S6 reads `pre_attn` at layer 16 (MLS gate layer 15 plus its +1 offset) with `--capture-graphsafe-key 16:pre_attn`,
+  and ties it to `post_block@15` in an eager test.
+- S4/S5/S6 run in both batch modes: `--a2-batch-invariant` gates on equality with solo runs; the default mode gates
+  on equality with a control batch (steered request replaced by an unsteered copy of its prompt).
+- `logparse.py` reads the resolved graph mode, capture sizes and block size from the startup log. Its patterns are
+  not yet validated against a GPU log and fail loudly if they find nothing.
+- The steering ranking is `steer_v2.json`, sha256 `fe8165cb556cdd3e89e64f256f0a0f13d69ded4747bb2bf3ad6d15e9c9594cbb`;
+  the gate file `gate_v2.json` (sha256 `a8a2ac69b8eca9d4330df4f677150ddcdc6c9d75c03c1049385c99fea49d4cd5`) is MLS-side.
