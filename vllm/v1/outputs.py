@@ -12,6 +12,7 @@ import torch
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.utils.torch_utils import PIN_MEMORY
+from vllm.v1.capture.types import CaptureResult
 from vllm.v1.core.sched.output import SchedulerOutput
 
 if TYPE_CHECKING:
@@ -355,6 +356,13 @@ class ModelRunnerOutput:
 
     # Iterations whose GPU timing has completed; see IterationTimer.
     iteration_records: list[SchedulerIterationDetails] = field(default_factory=list)
+
+    # req_id -> consumer_name -> terminal capture result.  Only
+    # populated by the model runner for requests whose capture-consumer
+    # finalize fired on this step.  The nested shape flows through
+    # ``EngineCoreOutput.capture_results`` to the output processor,
+    # which surfaces it on ``RequestOutput.capture_results``.
+    capture_results: dict[str, dict[str, CaptureResult]] = field(default_factory=dict)
 
     @staticmethod
     def with_kv_conn_output_only(

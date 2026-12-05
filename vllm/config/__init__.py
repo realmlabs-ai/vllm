@@ -4,6 +4,7 @@
 from vllm.config.attention import AttentionConfig, HiSparseConfig
 from vllm.config.aux_output import AuxOutputConfig
 from vllm.config.cache import CacheConfig
+from vllm.config.capture_consumers import CaptureConsumersConfig
 from vllm.config.compilation import (
     CompilationConfig,
     CompilationMode,
@@ -31,6 +32,7 @@ from vllm.config.model import (
     try_match_architecture_defaults,
 )
 from vllm.config.multimodal import MultiModalConfig
+from vllm.config.neuron_steering import NeuronSteeringConfig
 from vllm.config.observability import ObservabilityConfig
 from vllm.config.offload import (
     OffloadBackend,
@@ -77,6 +79,8 @@ __all__ = [
     "HiSparseConfig",
     # From vllm.config.cache
     "CacheConfig",
+    # From vllm.config.capture_consumers
+    "CaptureConsumersConfig",
     # From vllm.config.compilation
     "CompilationConfig",
     "CompilationMode",
@@ -137,6 +141,8 @@ __all__ = [
     # From vllm.config.speech_to_text
     "SpeechToTextConfig",
     "SpeechToTextParams",
+    # From vllm.config.neuron_steering
+    "NeuronSteeringConfig",
     # From vllm.config.structured_outputs
     "StructuredOutputsConfig",
     # From vllm.config.profiler

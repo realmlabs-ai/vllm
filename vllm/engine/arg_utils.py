@@ -56,6 +56,7 @@ from vllm.config import (
     MambaConfig,
     ModelConfig,
     MultiModalConfig,
+    NeuronSteeringConfig,
     ObservabilityConfig,
     OffloadConfig,
     ParallelConfig,
@@ -695,6 +696,39 @@ class EngineArgs:
     enable_mixed_moe_lora_format: bool = LoRAConfig.enable_mixed_moe_lora_format
     enable_moe_shared_loras: bool = LoRAConfig.enable_moe_shared_loras
     max_lora_cls_labels: int | None = LoRAConfig.max_lora_cls_labels
+    neuron_steering_ranking: str | None = None
+
+    # --capture-consumers is repeatable (action="append"); when unset the
+    # whole capture-consumer pipeline stays disabled.
+    capture_consumers: list[str] | None = None
+
+    # Byte budget (expressed in GB on the CLI) for the activation store that
+    # lets repeated captures over a shared prefix be served from RAM instead
+    # of re-forwarded. 0 disables it; only meaningful with --capture-consumers.
+    capture_activation_cache_gb: float = 0.0
+
+    # Capture-manager backpressure / overload controls (server-start tunable).
+    capture_dispatch_queue_size: int = 256
+    capture_overload_policy: str = "spill"
+    capture_spill_dir: str | None = None
+    capture_spill_max_bytes: int = 4 << 30
+
+    # Graph-safe per-request capture allowlist: repeatable ``layer:hook`` keys
+    # (e.g. --capture-graphsafe-key 12:post_block). ``layer`` and/or ``hook`` may
+    # be ``all`` (``12:all`` = every standard hook at layer 12; ``all:post_block``
+    # = that hook on every layer; ``all:all`` = everything). A per-request
+    # capture spec tapping only allowlisted keys runs at full cudagraph speed
+    # via persistent buffers; tapping any other key falls back to forcing the
+    # step eager. Each key reserves one ``[max_num_tokens, hidden]`` buffer, so
+    # ``all`` forms can reserve a lot of VRAM (logged at startup).
+    capture_graphsafe_keys: list[str] | None = None
+
+    # Programmatic override: Python callers (``LLM(capture_consumers=[...])``)
+    # pre-build a ``CaptureConsumersConfig`` directly and skip the CLI
+    # shorthand parser. When set, takes precedence over ``capture_consumers``.
+    # Typed as ``Any`` to avoid importing the capture config at module
+    # load time (the v1 capture package imports torch).
+    capture_consumers_config_override: Any = None
 
     ray_workers_use_nsight: bool = ParallelConfig.ray_workers_use_nsight
     num_gpu_blocks_override: int | None = CacheConfig.num_gpu_blocks_override
@@ -1684,6 +1718,98 @@ class EngineArgs:
                 "Shortcut for --logging-config.log_level. "
                 "Overrides that field if both are specified."
             ),
+        )
+
+        # Capture consumers arguments
+        capture_consumers_group = parser.add_argument_group(
+            title="CaptureConsumersConfig",
+            description="Configuration for the capture-consumer framework. "
+            "Consumers receive activation data produced during the forward "
+            "pass. Repeat the flag to register multiple consumers.",
+        )
+        capture_consumers_group.add_argument(
+            "--capture-consumers",
+            action="append",
+            default=None,
+            metavar="SPEC",
+            help="Register a capture consumer using shorthand "
+            "'name:key=val,key=val'. Repeat the flag for multiple "
+            "consumers (e.g. --capture-consumers filesystem:root=/tmp "
+            "--capture-consumers logging). Use YAML config for complex "
+            "parameter values.",
+        )
+        capture_consumers_group.add_argument(
+            "--capture-activation-cache-gb",
+            type=float,
+            default=EngineArgs.capture_activation_cache_gb,
+            metavar="GB",
+            help="CPU-RAM budget (in GB) for the activation store, which "
+            "serves repeated captures over a shared prefix from RAM instead "
+            "of re-forwarding them. 0 (default) disables it. Only takes "
+            "effect together with --capture-consumers.",
+        )
+        capture_consumers_group.add_argument(
+            "--capture-dispatch-queue-size",
+            type=int,
+            default=256,
+            help="Bound on the capture dispatch queue (the GPU-facing "
+            "backpressure point). <=0 leaves it unbounded (legacy; overload "
+            "grows memory without bound).",
+        )
+        capture_consumers_group.add_argument(
+            "--capture-overload-policy",
+            choices=["block", "drop", "spill"],
+            default="spill",
+            help="What to do when the dispatch queue is full: 'block' stalls "
+            "the forward pass (no loss), 'drop' discards the step's captures "
+            "(counted), 'spill' parks overflow on local disk and replays it "
+            "when the queue drains.",
+        )
+        capture_consumers_group.add_argument(
+            "--capture-spill-dir",
+            type=str,
+            default=None,
+            help="Local scratch directory for the 'spill' policy (defaults to "
+            "$TMPDIR/vllm-capture-spill). Use fast local storage.",
+        )
+        capture_consumers_group.add_argument(
+            "--capture-spill-max-bytes",
+            type=int,
+            default=4 << 30,
+            help="Cap on bytes buffered in the spill area; once exceeded, "
+            "'spill' degrades to 'block' (no loss).",
+        )
+        capture_consumers_group.add_argument(
+            "--capture-graphsafe-key",
+            dest="capture_graphsafe_keys",
+            action="append",
+            default=None,
+            metavar="LAYER:HOOK",
+            help="Allowlist a (layer, hook) for graph-safe per-request "
+            "capture (e.g. --capture-graphsafe-key 12:post_block). LAYER and/or "
+            "HOOK may be 'all': '12:all' = every standard hook at layer 12, "
+            "'all:post_block' = that hook on every layer, 'all:all' = everything. "
+            "A per-request capture spec tapping only allowlisted keys runs at "
+            "full cudagraph speed via a persistent buffer instead of forcing "
+            "the step eager; tapping any non-allowlisted key still forces "
+            "eager. Repeat the flag for multiple keys. Costs one persistent "
+            "buffer (max_num_tokens x hidden x dtype) per expanded key plus a "
+            "fixed copy per step at each key's layer; the total VRAM is logged "
+            "at startup.",
+        )
+
+        neuron_steering_group = parser.add_argument_group(
+            title="NeuronSteeringConfig",
+            description=NeuronSteeringConfig.__doc__,
+        )
+        neuron_steering_group.add_argument(
+            "--neuron-steering-ranking",
+            type=str,
+            default=None,
+            help="JSON neuron ranking for per-request neuron steering (MLP-intermediate "
+            "transport maps; Veer's steer.json format). Requests steer with "
+            "`neuron_steering='<reflect|amplify>:top<k>:<q>:<strength>:all'`. "
+            "Unset: no neuron-steering buffers or ops in the model.",
         )
 
         # Observability arguments
@@ -2688,6 +2814,12 @@ class EngineArgs:
         diffusion_config = self.create_diffusion_config()
         watermark_config = self.create_watermark_config()
 
+        neuron_steering_config = (
+            NeuronSteeringConfig.from_file(self.neuron_steering_ranking)
+            if self.neuron_steering_ranking
+            else None
+        )
+
         self._set_default_max_num_seqs_and_batched_tokens_args(
             usage_context,
             model_config,
@@ -2945,6 +3077,115 @@ class EngineArgs:
         if self.kda_decode_backend is not None:
             self.additional_config["kda_decode_backend"] = self.kda_decode_backend
 
+        # Capture consumers config — materialized from either the Python
+        # programmatic override (``LLM(capture_consumers=[...])``) or the
+        # repeatable ``--capture-consumers`` CLI flag.  The override takes
+        # precedence when both are set.
+        capture_consumers_config = None
+        if (
+            self.capture_consumers_config_override is not None
+            or self.capture_consumers
+            or self.capture_graphsafe_keys
+        ):
+            from vllm.v1.capture.config import (
+                CaptureConsumersConfig,
+                expand_graphsafe_keys,
+                graphsafe_buffer_bytes,
+                parse_consumer_spec,
+                resolve_graphsafe_shorthands,
+                validate_consumer_specs,
+            )
+
+            # Resolve the consumer specs in play (from the override config or
+            # the CLI strings).
+            override_cfg = self.capture_consumers_config_override
+            if override_cfg is not None:
+                consumer_specs = list(override_cfg.consumers)
+            elif self.capture_consumers:
+                consumer_specs = [
+                    parse_consumer_spec(s) for s in self.capture_consumers
+                ]
+                validate_consumer_specs(consumer_specs)
+            else:
+                consumer_specs = []
+
+            # Graph-safe shorthands: an explicit ``--capture-graphsafe-key`` /
+            # ``capture_graphsafe_keys`` OVERRIDES; otherwise the default is the
+            # union of what each registered consumer declares in code via
+            # ``CaptureConsumer.declared_graphsafe_keys(params)``.
+            raw_graphsafe_shorthands, graphsafe_source = resolve_graphsafe_shorthands(
+                consumer_specs, self.capture_graphsafe_keys
+            )
+
+            # Expand shorthands (``L:hook``/``L:all``/``all:hook``/``all:all``)
+            # into concrete (layer, hook) keys now that the layer count is
+            # known, and surface the persistent-VRAM cost (one
+            # ``[max_num_tokens, hidden]`` buffer per key).
+            expanded_graphsafe_keys: list[tuple[int, str]] = []
+            if raw_graphsafe_shorthands:
+                num_layers = model_config.hf_text_config.num_hidden_layers
+                expanded_graphsafe_keys = expand_graphsafe_keys(
+                    raw_graphsafe_shorthands, num_layers
+                )
+                if expanded_graphsafe_keys and self.max_num_batched_tokens:
+                    import torch
+
+                    hidden = model_config.get_hidden_size()
+                    dtype_bytes = torch.empty(
+                        0, dtype=model_config.dtype
+                    ).element_size()
+                    est_bytes = graphsafe_buffer_bytes(
+                        len(expanded_graphsafe_keys),
+                        self.max_num_batched_tokens,
+                        hidden,
+                        dtype_bytes,
+                    )
+                    log = logger.warning if est_bytes >= (1 << 30) else logger.info
+                    log(
+                        "capture: %d graph-safe key(s) from %s reserve ~%.1f "
+                        "MiB persistent VRAM (%d tokens x %d hidden x %d B, "
+                        "summed across ranks)",
+                        len(expanded_graphsafe_keys),
+                        graphsafe_source,
+                        est_bytes / (1 << 20),
+                        self.max_num_batched_tokens,
+                        hidden,
+                        dtype_bytes,
+                    )
+
+            if self.tensor_parallel_size > 1 or self.pipeline_parallel_size > 1:
+                raise ValueError(
+                    "Capture consumers require tensor_parallel_size == 1 and "
+                    "pipeline_parallel_size == 1."
+                )
+
+            if override_cfg is not None:
+                capture_consumers_config = override_cfg
+                # The programmatic override builds the config without graphsafe
+                # keys; fold in the resolved set (CLI or consumer-derived).
+                if (
+                    expanded_graphsafe_keys
+                    and not capture_consumers_config.graphsafe_keys
+                ):
+                    capture_consumers_config.graphsafe_keys = expanded_graphsafe_keys
+            elif consumer_specs:
+                capture_consumers_config = CaptureConsumersConfig(
+                    consumers=consumer_specs,
+                    dispatch_queue_size=self.capture_dispatch_queue_size,
+                    overload_policy=self.capture_overload_policy,
+                    spill_dir=self.capture_spill_dir,
+                    spill_max_bytes=self.capture_spill_max_bytes,
+                    graphsafe_keys=expanded_graphsafe_keys,
+                )
+
+        # Apply the activation-store budget to whichever config we ended up
+        # with (CLI- or override-built). Capture must be active for it to
+        # matter; a budget with no consumers is a harmless no-op.
+        if capture_consumers_config is not None and self.capture_activation_cache_gb:
+            capture_consumers_config.activation_cache_bytes = int(
+                self.capture_activation_cache_gb * 1_000_000_000
+            )
+
         config = VllmConfig(
             model_config=model_config,
             cache_config=cache_config,
@@ -2959,6 +3200,8 @@ class EngineArgs:
             mamba_config=mamba_config,
             kernel_config=kernel_config,
             lora_config=lora_config,
+            capture_consumers_config=capture_consumers_config,
+            neuron_steering_config=neuron_steering_config,
             speculative_config=speculative_config,
             watermark_config=watermark_config,
             diffusion_config=diffusion_config,

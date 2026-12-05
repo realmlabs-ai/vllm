@@ -144,6 +144,15 @@ class Scheduler(SchedulerInterface):
             defaultdict(set) if include_finished_set else None
         )
 
+        # ``capture_wait`` late-result routing: capture results can finalize
+        # after the owning request finished (and is no longer tracked), so we
+        # remember its ``client_index`` to route the late ``EngineCoreOutputs``
+        # to the right front-end. Only non-zero clients are recorded — client 0
+        # is the default fallback, so single-front-end deployments stay empty
+        # (no overhead, no leak). Bounded as a backstop for entries whose
+        # results were instead delivered in-band and never late-popped.
+        self._capture_client_index: dict[str, int] = {}
+
         # Scheduling constraints.
         self.max_num_running_reqs = self.scheduler_config.max_num_seqs
         # Admission into RUNNING. Separate from max_num_running_reqs, which
@@ -380,6 +389,9 @@ class Scheduler(SchedulerInterface):
         # Create the KV cache manager.
         if hash_block_size is None:
             hash_block_size = block_size
+        # Granularity ``Request.block_hashes`` is computed at; forwarded to
+        # the worker for capture activation-store keying (can differ from
+        # ``block_size`` for hybrid / context-parallel configs).
         self.hash_block_size = hash_block_size
         self.kv_cache_manager = KVCacheManager(
             kv_cache_config=kv_cache_config,
@@ -1717,6 +1729,7 @@ class Scheduler(SchedulerInterface):
                 req_to_new_blocks[req.request_id].get_block_ids(),
                 req.prefill_token_ids,
                 uses_mrope=self.model_uses_mrope,
+                hash_block_size=self.hash_block_size,
             )
             for req in scheduled_new_reqs
         ]
@@ -2425,6 +2438,7 @@ class Scheduler(SchedulerInterface):
             self.aux_output_connector.objects_dropped(
                 model_runner_output.aux_dropped_objects
             )
+        capture_results = model_runner_output.capture_results
 
         # Every GPU write enqueued by this and earlier steps has completed, so it is
         # safe to return deferred-free blocks to the pool.
@@ -2714,6 +2728,7 @@ class Scheduler(SchedulerInterface):
                         prompt_token_id_logprobs=prompt_token_id_logprobs,
                         pooling_output=pooler_output,
                         stop_reason=request.stop_reason,
+                        capture_results=capture_results.pop(req_id, {}),
                         events=request.take_events(),
                         prefill_stats=prefill_stats,
                         spec_decode_metrics=(
@@ -2859,6 +2874,21 @@ class Scheduler(SchedulerInterface):
             client_eco.packed_logprobs = logprobs.gather_requests(
                 rows, len(client_eco.outputs)
             )
+
+        # Anything still in ``capture_results`` finalized AFTER its request
+        # finished (no EngineCoreOutput exists to carry it). Surface it
+        # batch-level for ``capture_wait`` clients, routed to the owning
+        # front-end via the remembered client_index (default 0).
+        late_by_client: dict[int, dict] = defaultdict(dict)
+        for rid, res in capture_results.items():
+            if res:
+                late_by_client[self._capture_client_index.pop(rid, 0)][rid] = res
+        for client_index, results in late_by_client.items():
+            eco = engine_core_outputs.get(client_index)
+            if eco is None:
+                eco = EngineCoreOutputs()
+                engine_core_outputs[client_index] = eco
+            eco.late_capture_results = results
 
         finished_req_ids = self.finished_req_ids_dict
         if finished_req_ids:
@@ -3251,6 +3281,19 @@ class Scheduler(SchedulerInterface):
                 request.spec_decode_metrics = RequestSpecDecodeMetrics.new(
                     self.num_spec_tokens
                 )
+            if (
+                request.client_index != 0
+                and request.sampling_params is not None
+                and request.sampling_params.capture
+            ):
+                self._capture_client_index[request.request_id] = request.client_index
+                # Backstop bound (FIFO): drop the oldest entry if results were
+                # delivered in-band and never late-popped. Late results arrive
+                # within seconds, so live entries are never evicted in practice.
+                while len(self._capture_client_index) > 16384:
+                    self._capture_client_index.pop(
+                        next(iter(self._capture_client_index))
+                    )
             if self.connector is not None:
                 kv_transfer_params = request.kv_transfer_params
                 if kv_transfer_params and kv_transfer_params.get("do_remote_prefill"):
@@ -3262,6 +3305,15 @@ class Scheduler(SchedulerInterface):
 
             if self.ec_connector is not None:
                 self.ec_connector.on_new_request(request)
+
+    def take_capture_client_index(self, req_id: str) -> int:
+        """Pop the owning front-end client index for a capture request.
+
+        Used by the engine core's idle-loop late-capture drain to route
+        ``capture_wait`` results to the client that issued the request.
+        Returns 0 (the default front-end) for unrecorded requests.
+        """
+        return self._capture_client_index.pop(req_id, 0)
 
     def finish_requests(
         self, request_ids: str | Iterable[str] | None, finished_status: RequestStatus

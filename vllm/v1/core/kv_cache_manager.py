@@ -9,6 +9,10 @@ from typing import Literal, overload
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
+from vllm.v1.capture.activation_store import (
+    get_active_activation_store,
+    try_reserve_store_serve,
+)
 from vllm.v1.core.kv_cache_coordinator import (
     HybridKVCacheCoordinator,
     get_kv_cache_coordinator,
@@ -156,6 +160,9 @@ class KVCacheManager:
         self.enable_caching = enable_caching
         self.enable_kv_cache_events = enable_kv_cache_events
         self.collect_stats = collect_stats
+        # Granularity ``Request.block_hashes`` is computed at; used to
+        # compose activation-store keys when serving captures from the store.
+        self.hash_block_size = hash_block_size
         self.metrics_collector = metrics_collector
         # FIXME: make prefix cache stats conditional on collect_stats. We still need
         # this comment because when the log stats is enabled there are still
@@ -349,6 +356,50 @@ class KVCacheManager:
         # num_computed_tokens to be block-size aligned. Removing this limitation
         # could slightly improve performance in the future.
         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
+
+        # A prompt-touching capture request caps the hit at its lowest
+        # captured prompt position so that position (and everything after) is
+        # re-forwarded and its residual can be captured; lower positions still
+        # reuse the cache. find_longest_cache_hit() block-aligns the cap down,
+        # so the request stays block-size aligned. None means no clamp.
+        capture_limit = request.get_capture_prefix_cache_limit()
+        if capture_limit is not None:
+            # Step A: if the whole captured prompt prefix is already in the
+            # activation store, serve it from there (the worker injects the
+            # rows) and reuse the full KV prefix instead of re-forwarding. The
+            # snapshot is taken atomically under the store lock, so it cannot
+            # race concurrent eviction. On any miss this is a no-op and the C
+            # clamp below applies, so a captured position is never served from
+            # the KV cache without its residual being available.
+            sp = request.sampling_params
+            # A whole-prefix serve is sound only when every captured position
+            # sits below the block-aligned reuse boundary. Even on a full cache
+            # hit the last block is recomputed for logits (see
+            # max_cache_hit_length above), and that forward fires the capture
+            # hooks for its positions -- serving those same positions from the
+            # store emits them twice. A block-aligned prompt came back with
+            # num_tokens + block_size rows, its final block duplicated
+            # bit-for-bit; other lengths escaped only because a partial
+            # trailing block is unhashable and the reservation already bailed.
+            positions = (sp.capture_store_positions or []) if sp is not None else []
+            reuse_boundary = (
+                (request.num_tokens - 1) // self.hash_block_size
+            ) * self.hash_block_size
+            served = (
+                sp is not None
+                and bool(positions)
+                and max(positions) < reuse_boundary
+                and try_reserve_store_serve(
+                    request.request_id,
+                    request.block_hashes,
+                    self.hash_block_size,
+                    sp.capture_store_hook_layers or [],
+                    positions,
+                )
+            )
+            if not served:
+                max_cache_hit_length = min(max_cache_hit_length, capture_limit)
+
         computed_blocks, num_new_computed_tokens, num_uncached = (
             self.coordinator.find_longest_cache_hit(
                 request.block_hashes, max_cache_hit_length, request.num_tokens
@@ -769,6 +820,25 @@ class KVCacheManager:
         """
         if not self.coordinator.reset_prefix_cache():
             return False
+        # The activation store is keyed by prefix-block content under the
+        # current weights; a reset (notably an RLHF weight update) invalidates
+        # that premise, so drop it alongside the prefix cache. Same process as
+        # the runner under TP1/PP1, so the global store is visible here.
+        store = get_active_activation_store()
+        if store is not None:
+            stats = store.stats()
+            store.invalidate_all()
+            if stats.entries:
+                logger.info(
+                    "Capture activation store invalidated on prefix-cache "
+                    "reset: dropped entries=%d bytes=%d (lifetime hits=%d "
+                    "puts=%d evictions=%d)",
+                    stats.entries,
+                    stats.resident_bytes,
+                    stats.hits,
+                    stats.puts,
+                    stats.evictions,
+                )
         if self.collect_stats:
             assert self.prefix_cache_stats is not None
             self.prefix_cache_stats.reset = True

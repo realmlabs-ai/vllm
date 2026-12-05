@@ -435,6 +435,73 @@ class SamplingParams(
     thinking_token_budget: int | None = None
     """Maximum number of tokens allowed for thinking operations."""
 
+    capture: dict[str, Any] | None = None
+    """Per-request opt-in for capture consumers, keyed by consumer name.
+
+    The value at each key is the consumer-specific spec (consumers define
+    their own schemas). Only consumers with ``reads_client_spec = True`` accept
+    per-request specs.
+
+    Validation at ``SamplingParams`` construction is strictly structural:
+    the field must be either ``None`` or a ``dict[str, Any]`` (with
+    string keys). Per-consumer validation — shape, layer-in-range,
+    byte-budget, prefix-cache positions — runs at the OpenAI entrypoint
+    against the active consumer registry and is *not* performed here.
+
+    The entrypoint validates each value at admission but leaves the raw
+    payload in place: :class:`CaptureSpec` is not serializable across the
+    engine IPC boundary, so the worker re-validates from this raw dict.
+    Admission instead records the resolved prompt-overlap on
+    ``capture_touches_prompt``."""
+
+    capture_touches_prompt: bool | None = None
+    """Whether this request's capture spec taps any prompt-range position.
+
+    Resolved by the OpenAI entrypoint's ``_admit_capture`` once the
+    consumer specs are validated (it is the only place the resolved
+    positions exist at admission). Drives prefix-cache reuse via
+    :meth:`vllm.v1.request.Request.get_skip_reading_prefix_cache`:
+
+    - ``True``  — a prompt position is captured; the prefix must be
+      re-forwarded, so prefix-cache reuse is skipped for this request.
+    - ``False`` — only generated positions are captured; prefix caching
+      is safe and kept.
+    - ``None``  — unclassified (e.g. the offline ``LLM`` path, which does
+      not resolve specs at admission). Treated conservatively as
+      prompt-touching.
+
+    Not client-settable; ignore any value supplied at construction."""
+
+    capture_min_prompt_position: int | None = None
+    """Lowest prompt position this request's capture taps, or ``None``.
+
+    Set by ``_admit_capture`` alongside ``capture_touches_prompt`` when the
+    latter is ``True``. Prefix-cache reuse is clamped to this position so
+    it (and every later position) is re-forwarded and its residual can be
+    captured; positions strictly below it may still be served from cache.
+    See :meth:`vllm.v1.request.Request.get_capture_prefix_cache_limit`.
+    ``None`` when no capture clamp applies (no capture, generated-only, or
+    unclassified). Not client-settable."""
+
+    capture_store_hook_layers: list[tuple[str, int]] | None = None
+    """Union of ``(hook, layer)`` pairs this request's capture taps.
+
+    Set by ``_admit_capture`` for prompt-touching captures. Used by the
+    scheduler with ``capture_store_positions`` and the request's block
+    hashes to test whether the captured prompt prefix is wholly resident in
+    the activation store (and serve it from there instead of re-forwarding).
+    Not client-settable."""
+
+    capture_store_positions: list[int] | None = None
+    """Union of captured prompt positions (sorted) for activation-store
+    serve. Set by ``_admit_capture`` alongside ``capture_store_hook_layers``.
+    Not client-settable."""
+
+    neuron_steering: str | None = None
+    """Neuron-steering spec ``<reflect|amplify>:top<k>:<q>:<strength>:all`` over the
+    server's ranking (``--neuron-steering-ranking``), applied at every token of the
+    request. ``None``: no neuron steering."""
+
     repetition_detection: RepetitionDetectionParams | None = None
     """Parameters for detecting repetitive N-gram patterns in output tokens.
     If such repetition is detected, generation will be ended early. LLMs can
@@ -495,6 +562,8 @@ class SamplingParams(
         routed_experts_prompt_start: int = 0,
         # Debugging / RL-specific parameters.
         trace_decode_token_ids: list[int] | None = None,
+        capture: dict[str, Any] | None = None,
+        neuron_steering: str | None = None,
     ) -> "SamplingParams":
         if logit_bias is not None:
             # Fast path uses a dict comprehension; on failure we iterate once
@@ -562,6 +631,8 @@ class SamplingParams(
             repetition_detection=repetition_detection,
             routed_experts_prompt_start=routed_experts_prompt_start,
             trace_decode_token_ids=trace_decode_token_ids,
+            capture=capture,
+            neuron_steering=neuron_steering,
         )
 
     def __post_init__(self) -> None:
@@ -635,6 +706,7 @@ class SamplingParams(
             self.output_text_buffer_length = max(len(s) for s in self.stop) - 1
 
         self._verify_args()
+        self._validate_capture()
 
         if (
             envs.VLLM_BATCH_INVARIANT
@@ -661,10 +733,38 @@ class SamplingParams(
             # If prefix caching is enabled,
             # the output of prompt logprobs may less than n_prompt_tokens,
             # we need to skip reading cache at this request.
+            #
+            # Capture is handled separately, once its specs are resolved at
+            # admission (see ``capture_touches_prompt``).
             self.skip_reading_prefix_cache = (
                 self.prompt_logprobs is not None
                 or self.prompt_logprob_token_ids is not None
             )
+
+    def _validate_capture(self) -> None:
+        """Structural check on ``capture``.
+
+        Only verifies the shape at construction time (``dict[str, Any]``
+        with string keys). Per-consumer validation — against the active
+        consumer registry, with access to the request context — happens
+        in the OpenAI entrypoint (``_admit_capture``). Leaving full
+        validation out of ``SamplingParams`` keeps the module free of
+        any capture-framework imports.
+        """
+        capture = self.capture
+        if capture is None:
+            return
+        if not isinstance(capture, dict):
+            raise ValueError(
+                "capture must be a dict keyed by consumer name, got "
+                f"{type(capture).__name__}"
+            )
+        for key in capture:
+            if not isinstance(key, str):
+                raise ValueError(
+                    "capture keys must be strings (consumer names), got "
+                    f"{type(key).__name__} ({key!r})"
+                )
 
     def _verify_args(self) -> None:
         _verify_num_sequences(self.n, "n")

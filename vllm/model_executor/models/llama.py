@@ -36,6 +36,10 @@ from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.activation import SiluAndMul
+from vllm.model_executor.layers.activation_capture import (
+    maybe_capture_post_block,
+    maybe_capture_residual,
+)
 from vllm.model_executor.layers.attention import (
     Attention,
     EncoderOnlyAttention,
@@ -261,6 +265,7 @@ class LlamaDecoderLayer(nn.Module):
         config = config or vllm_config.model_config.hf_config
         cache_config = vllm_config.cache_config
         quant_config = self.get_quant_config(vllm_config)
+        self.layer_idx = extract_layer_index(prefix)
 
         self.hidden_size = config.hidden_size
         max_position_embeddings = getattr(config, "max_position_embeddings", 8192)
@@ -322,11 +327,14 @@ class LlamaDecoderLayer(nn.Module):
             hidden_states = self.input_layernorm(hidden_states)
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
+        maybe_capture_residual(residual, self.layer_idx, "pre_attn")
         hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
 
         # Fully Connected
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+        maybe_capture_residual(residual, self.layer_idx, "post_attn")
         hidden_states = self.mlp(hidden_states)
+        maybe_capture_post_block(hidden_states, residual, self.layer_idx)
         return hidden_states, residual
 
     def get_quant_config(self, vllm_config: VllmConfig) -> QuantizationConfig | None:
@@ -448,6 +456,11 @@ class LlamaModel(nn.Module, EagleModelMixin):
             )
 
         hidden_states, _ = self.norm(hidden_states, residual)
+        # Live tensor (feeds the LM head), so the capture op survives inductor DCE --
+        # unlike post_block's dead ``residual + hidden_states`` temporary.
+        maybe_capture_residual(
+            hidden_states, self.config.num_hidden_layers - 1, "post_norm"
+        )
 
         if len(aux_hidden_states) > 0:
             return hidden_states, aux_hidden_states

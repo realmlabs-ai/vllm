@@ -12,6 +12,9 @@ import numpy as np
 import torch
 
 from vllm.lora.request import LoRARequest
+
+if TYPE_CHECKING:
+    from vllm.v1.capture.types import CaptureResult
 from vllm.outputs import (
     STREAM_FINISHED,
     CompletionOutput,
@@ -385,6 +388,7 @@ class RequestState:
         kv_transfer_params: dict[str, Any] | None = None,
         ec_transfer_params: dict[str, Any] | None = None,
         error: RequestError | None = None,
+        capture_results: "dict[str, CaptureResult] | None" = None,
     ) -> RequestOutput | PoolingRequestOutput | None:
         finished = finish_reason is not None
         final_only = self.output_kind == RequestOutputKind.FINAL_ONLY
@@ -401,6 +405,7 @@ class RequestState:
                 error=error,
                 num_cached_tokens=self.num_cached_tokens,
                 num_cache_creation_tokens=self.num_cache_creation_tokens,
+                capture_results=capture_results,
             )
 
         if self.stream_interval > 1:
@@ -451,6 +456,7 @@ class RequestState:
             ec_transfer_params,
             num_cached_tokens=num_cached_tokens,
             num_cache_creation_tokens=num_cache_creation_tokens,
+            capture_results=capture_results,
         )
 
     def _new_request_output(
@@ -464,6 +470,7 @@ class RequestState:
         *,
         num_cached_tokens: int,
         num_cache_creation_tokens: int,
+        capture_results: "dict[str, CaptureResult] | None" = None,
     ) -> RequestOutput | PoolingRequestOutput:
         # If prompt embeds were used, put placeholder prompt token ids
         prompt_token_ids = self.prompt_token_ids
@@ -507,6 +514,7 @@ class RequestState:
             num_cached_tokens=num_cached_tokens,
             num_cache_creation_tokens=num_cache_creation_tokens,
             metrics=copy.copy(self.stats),
+            capture_results=dict(capture_results) if capture_results else {},
         )
 
     def _new_completion_output(
@@ -602,6 +610,12 @@ class OutputProcessor:
         self.tokenizer = tokenizer
         self.stream_interval = stream_interval
         self.request_states: dict[str, RequestState] = {}
+        # ``capture_wait``: capture results that finalized after their
+        # request finished, awaiting collection via
+        # ``AsyncLLM.wait_for_capture_results``. Insertion-ordered and
+        # bounded so uncollected entries cannot leak.
+        self._late_capture_results: dict[str, dict] = {}
+        self._late_capture_events: dict[str, asyncio.Event] = {}
         self.parent_requests: dict[str, ParentRequest] = {}
         self.external_req_ids: defaultdict[str, list[str]] = defaultdict(list)
         self.lora_states = LoRARequestStates(collect_stats)
@@ -763,6 +777,15 @@ class OutputProcessor:
             # Queue the streaming update otherwise.
             req_state.input_chunk_queue.append(update)
 
+    def pop_late_capture_results(self, request_id: str) -> dict | None:
+        """Collect (and clear) late capture results for ``request_id``."""
+        self._late_capture_events.pop(request_id, None)
+        return self._late_capture_results.pop(request_id, None)
+
+    def register_late_capture_event(self, request_id: str) -> asyncio.Event:
+        """Event set when late capture results for ``request_id`` arrive."""
+        return self._late_capture_events.setdefault(request_id, asyncio.Event())
+
     def process_outputs(
         self,
         engine_core_outputs: list[EngineCoreOutput],
@@ -771,6 +794,7 @@ class OutputProcessor:
         weight_version: str | None = None,
         packed_logprobs: LogprobsLists | None = None,
         first_output_idx: int = 0,
+        late_capture_results: dict[str, dict] | None = None,
     ) -> OutputProcessorOutput:
         """Process the EngineCoreOutputs:
         1) Compute stats for logging
@@ -794,6 +818,20 @@ class OutputProcessor:
         """
         request_outputs: list[RequestOutput | PoolingRequestOutput] = []
         reqs_to_abort: list[str] = []
+        if late_capture_results:
+            for rid, late in late_capture_results.items():
+                # ``rid`` is the engine-internal request id, which may carry
+                # a random suffix on top of the client-facing id that
+                # ``wait_for_capture_results`` callers hold (e.g.
+                # ``cmpl-x-0-<suffix>`` vs ``cmpl-x-0``). Index under both.
+                for key in {rid, rid.rsplit("-", 1)[0]}:
+                    self._late_capture_results[key] = late
+                    if (ev := self._late_capture_events.get(key)) is not None:
+                        ev.set()
+            # Bound the stash: clients that never collect must not leak.
+            while len(self._late_capture_results) > 4096:
+                self._late_capture_results.pop(next(iter(self._late_capture_results)))
+
         for output_idx, engine_core_output in enumerate(
             engine_core_outputs, first_output_idx
         ):
@@ -892,6 +930,7 @@ class OutputProcessor:
                 kv_transfer_params,
                 ec_transfer_params,
                 error=request_error,
+                capture_results=engine_core_output.capture_results,
             ):
                 if streaming_chunk_boundary:
                     request_output.finished = False

@@ -26,6 +26,9 @@ from vllm.entrypoints.generate.base.protocol import (
     validate_structural_tag_response_format,
     validate_structured_outputs_structural_tag,
 )
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    CaptureResultResponse,
+)
 from vllm.entrypoints.openai.utils import validate_integer_input
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
 from vllm.exceptions import VLLMValidationError
@@ -297,6 +300,30 @@ class CompletionRequest(OpenAIBaseModel):
             "are always sent immediately. Ignored for non-streaming requests."
         ),
     )
+    capture: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Per-request opt-in for capture consumers, keyed by consumer "
+            "instance name. See "
+            "``ChatCompletionRequest.capture`` for the full schema."
+        ),
+    )
+    capture_wait: bool = Field(
+        default=False,
+        description=(
+            "When true (and `capture` is set), hold the response until this "
+            "request's capture results have finalized (files durable), then "
+            "report them in `capture_results`. Capture writes are otherwise "
+            "asynchronous and may land after the response."
+        ),
+    )
+
+    neuron_steering: str | None = Field(
+        default=None,
+        description="Neuron-steering spec '<reflect|amplify>:top<k>:<q>:<strength>:all' "
+        "over the ranking the server was started with (--neuron-steering-ranking); "
+        "applied at every token of this request. Unset: no neuron steering.",
+    )
 
     # --8<-- [end:completion-extra-params]
 
@@ -408,7 +435,7 @@ class CompletionRequest(OpenAIBaseModel):
         if self.ec_transfer_params:
             # Pass in ec_transfer_params via extra_args
             extra_args["ec_transfer_params"] = self.ec_transfer_params
-        return SamplingParams.from_optional(
+        sampling_params = SamplingParams.from_optional(
             n=self.n,
             **sampling_params,
             watermarking=self.watermarking,
@@ -437,7 +464,11 @@ class CompletionRequest(OpenAIBaseModel):
             repetition_detection=self.repetition_detection,
             thinking_token_budget=self.thinking_token_budget,
             routed_experts_prompt_start=self.routed_experts_prompt_start,
+            neuron_steering=self.neuron_steering,
         )
+        if self.capture is not None:
+            sampling_params.capture = dict(self.capture)
+        return sampling_params
 
     @model_validator(mode="before")
     @classmethod
@@ -729,6 +760,14 @@ class CompletionResponse(OpenAIBaseModel):
         default=None, description="ECTransfer parameters."
     )
     metrics: PerRequestMetrics | None = None
+    capture_results: dict[str, CaptureResultResponse] | None = Field(
+        default=None,
+        description=(
+            "Per-consumer capture results from the capture-consumer "
+            "framework. Keyed by consumer instance name. Omitted when no "
+            "consumer produced a result for this request."
+        ),
+    )
 
 
 class CompletionResponseStreamChoice(OpenAIBaseModel):

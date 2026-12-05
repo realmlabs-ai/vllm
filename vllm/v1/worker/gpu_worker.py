@@ -660,6 +660,11 @@ class Worker(WorkerBase):
         assert self.worker_sentinel is not None
         return self.worker_sentinel.handle_command(ft_request)
 
+    def drain_pending_capture_results(self) -> dict:
+        """collective_rpc target -- see GPUModelRunner.drain_pending_capture_results."""  # noqa: E501
+        fn = getattr(self.model_runner, "drain_pending_capture_results", None)
+        return fn() if fn is not None else {}
+
     # FIXME(youkaichao & ywang96): Use TorchDispatchMode instead of memory pool
     # to hijack tensor allocation.
     def load_model(self, *, load_dummy_weights: bool = False) -> None:

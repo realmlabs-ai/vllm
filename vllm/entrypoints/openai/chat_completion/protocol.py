@@ -99,6 +99,32 @@ def _coerce_tool_calls_to_list(tool_calls: Any) -> Any:
     return list(tool_calls)
 
 
+class CaptureResultResponse(OpenAIBaseModel):
+    """Per-consumer capture result surfaced on the API response.
+
+    Thin pydantic mirror of :class:`vllm.v1.capture.types.CaptureResult`
+    used for serialization on OpenAI chat/completion responses. The
+    framework keeps each consumer's terminal result around — a
+    ``CaptureResultResponse`` is emitted per consumer name under the
+    response body's ``capture_results`` dict.
+
+    Fields:
+
+    - ``status``: the capture lifecycle state (``"pending"`` / ``"ok"`` /
+      ``"partial_error"`` / ``"error"`` / ``"not_requested"``). Consumers
+      should not return terminal ``"pending"``; it is included here for
+      completeness.
+    - ``error``: first error message, or ``None``.
+    - ``payload``: consumer-specific opaque dict. The filesystem consumer
+      writes ``{"paths": [...]}``; other consumers may expose their own
+      schemas.
+    """
+
+    status: Literal["pending", "ok", "partial_error", "error", "not_requested"]
+    error: str | None = None
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
 class ChatMessage(OpenAIBaseModel):
     role: str
     content: str | None = None
@@ -191,6 +217,15 @@ class ChatCompletionResponse(OpenAIBaseModel):
         default=None, description="ECTransfer parameters."
     )
     metrics: PerRequestMetrics | None = None
+    capture_results: dict[str, CaptureResultResponse] | None = Field(
+        default=None,
+        description=(
+            "Per-consumer capture results from the capture-consumer "
+            "framework. Keyed by consumer instance name. Omitted when no "
+            "consumer produced a result for this request (keeps the "
+            "payload small for the common uncaptured case)."
+        ),
+    )
 
 
 class ChatCompletionResponseStreamChoice(OpenAIBaseModel):
@@ -224,6 +259,16 @@ class ChatCompletionStreamResponse(OpenAIBaseModel):
     # Rendered prompt text from chat templating (only set when
     # ``return_prompt_text=True`` on the request); only sent on the first chunk.
     prompt_text: str | None = None
+    capture_results: dict[str, CaptureResultResponse] | None = Field(
+        default=None,
+        description=(
+            "Per-consumer capture results from the capture-consumer "
+            "framework. Keyed by consumer instance name. Emitted only on "
+            "the final SSE frame when at least one consumer produced a "
+            "result for this request; omitted otherwise so the streamed "
+            "envelope stays small for the uncaptured common case."
+        ),
+    )
     metrics: PerRequestMetrics | None = None
     # vLLM-specific: KV transfer params returned with the final chunk
     kv_transfer_params: dict[str, Any] | None = Field(
@@ -588,6 +633,39 @@ class ChatCompletionRequest(OpenAIBaseModel):
             "are always sent immediately. Ignored for non-streaming requests."
         ),
     )
+    capture: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Per-request opt-in for capture consumers, keyed by consumer "
+            "instance name. Each value is an opaque raw spec that the "
+            "corresponding consumer's ``validate_client_spec`` interprets "
+            "(the filesystem consumer expects a ``FilesystemCaptureRequest``-"
+            "shaped dict — ``request_id``, ``tag``, ``hooks``, ``positions``, "
+            'and an optional ``layout`` of ``"per_file"`` (default) or '
+            '``"packed"`` (one indexed file per request); other consumers '
+            "expose their own schema). The "
+            "response body returns a sibling ``capture_results`` dict with "
+            "per-consumer status/payload. Rejected with HTTP 400 when a "
+            "name does not match any registered consumer or when the raw "
+            "spec fails the consumer's admission validator."
+        ),
+    )
+    capture_wait: bool = Field(
+        default=False,
+        description=(
+            "When true (and `capture` is set), hold the response until this "
+            "request's capture results have finalized (files durable), then "
+            "report them in `capture_results`. Capture writes are otherwise "
+            "asynchronous and may land after the response."
+        ),
+    )
+
+    neuron_steering: str | None = Field(
+        default=None,
+        description="Neuron-steering spec '<reflect|amplify>:top<k>:<q>:<strength>:all' "
+        "over the ranking the server was started with (--neuron-steering-ranking); "
+        "applied at every token of this request. Unset: no neuron steering.",
+    )
 
     # --8<-- [end:chat-completion-extra-params]
 
@@ -819,7 +897,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
         if self.ec_transfer_params:
             # Pass in ec_transfer_params via extra_args
             extra_args["ec_transfer_params"] = self.ec_transfer_params
-        return SamplingParams.from_optional(
+        sampling_params = SamplingParams.from_optional(
             n=self.n,
             **sampling_params,
             watermarking=self.watermarking,
@@ -852,7 +930,16 @@ class ChatCompletionRequest(OpenAIBaseModel):
             skip_clone=True,  # Created fresh per request, safe to skip clone
             repetition_detection=self.repetition_detection,
             routed_experts_prompt_start=self.routed_experts_prompt_start,
+            neuron_steering=self.neuron_steering,
         )
+        # Attach the capture dict (keyed by consumer name). The
+        # entrypoint's ``_admit_capture`` mutates each value in place
+        # from the raw shape to a ``CaptureSpec`` once the consumer
+        # validator accepts it. Copy to avoid sharing the pydantic
+        # internal reference across requests.
+        if self.capture is not None:
+            sampling_params.capture = dict(self.capture)
+        return sampling_params
 
     @model_validator(mode="before")
     @classmethod

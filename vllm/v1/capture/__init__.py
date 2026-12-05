@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Public API for the capture-consumer framework."""
+
+from __future__ import annotations
+
+from vllm.v1.capture.consumer import CaptureConsumer
+from vllm.v1.capture.errors import (
+    CaptureValidationError,
+    UnknownCaptureConsumerError,
+)
+from vllm.v1.capture.sink import CaptureSink
+from vllm.v1.capture.types import (
+    CaptureChunk,
+    CaptureContext,
+    CaptureFinalize,
+    CaptureKey,
+    CaptureResult,
+    CaptureSpec,
+    CaptureStatus,
+    HookName,
+    PositionSelector,
+    VllmInternalRequestId,
+    capture_expert_parallel_size,
+    captured_prompt_positions,
+    min_captured_prompt_position,
+    spec_touches_prompt,
+)
+
+__all__ = [
+    "CaptureChunk",
+    "CaptureConsumer",
+    "CaptureContext",
+    "CaptureFinalize",
+    "CaptureKey",
+    "CaptureResult",
+    "CaptureSink",
+    "CaptureSpec",
+    "CaptureStatus",
+    "CaptureValidationError",
+    "HookName",
+    "PositionSelector",
+    "UnknownCaptureConsumerError",
+    "VllmInternalRequestId",
+    "capture_expert_parallel_size",
+    "captured_prompt_positions",
+    "min_captured_prompt_position",
+    "spec_touches_prompt",
+]

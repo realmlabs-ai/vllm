@@ -84,8 +84,16 @@ class Request:
         abort_immediately: bool = False,
         kv_hints: KvHintsEnvelope | None = None,
         block_hashes: list["BlockHash"] | None = None,
+        external_req_id: str | None = None,
     ) -> None:
         self.request_id = request_id
+        # The original client-supplied request id (the id the API returned).
+        # ``request_id`` above is the vLLM-internal id, which adds a random
+        # suffix unless randomization is disabled. ``external_req_id`` lets
+        # downstream consumers (e.g. capture) correlate back to the client.
+        # Optional/None-safe: equals the internal id when randomization is
+        # off, and is unset for synthetically constructed requests.
+        self.external_req_id = external_req_id
         self.client_index = client_index
         self.priority = priority
         self.sampling_params = sampling_params
@@ -269,6 +277,7 @@ class Request:
     ) -> "Request":
         return cls(
             request_id=request.request_id,
+            external_req_id=request.external_req_id,
             client_index=request.client_index,
             prompt_token_ids=request.prompt_token_ids,
             prompt_embeds=request.prompt_embeds,
@@ -373,15 +382,39 @@ class Request:
         0 when the request skips cache reads, the first scored prompt row for
         prompt scoring, or None when unbounded.
         See docs/training/prompt_token_id_logprobs.md."""
+        # A capture request of unknown classification (``capture_touches_prompt
+        # is None``) skips cache reads: a hit never fires the hook taps on the
+        # cached prefix. Classified captures are clamped in
+        # ``KVCacheManager.get_computed_blocks``.
+        sp = self.sampling_params
+        if sp is not None and sp.capture and sp.capture_touches_prompt is None:
+            return 0
         params = self.sampling_params or self.pooling_params
         if params is not None and params.skip_reading_prefix_cache:
             return 0
-        sp = self.sampling_params
         if sp is not None and (
             sp.prompt_logprobs is not None or sp.prompt_logprob_token_ids is not None
         ):
             return sp.prompt_logprob_start or 0
         return None
+
+    def get_capture_prefix_cache_limit(self) -> int | None:
+        """Upper bound on prefix-cache hit length imposed by capture.
+
+        A prompt-touching capture must re-forward from its lowest captured
+        prompt position so that position's residual is produced; positions
+        strictly below it may still be served from cache. Returns that floor
+        as a cap on the cache-hit length, or ``None`` when no capture clamp
+        applies (no capture, generated-only, or unclassified — the
+        unclassified case is instead handled by
+        :meth:`get_skip_reading_prefix_cache` skipping reuse entirely).
+        """
+        sp = self.sampling_params
+        if sp is None or not sp.capture:
+            return None
+        if sp.capture_touches_prompt is not True:
+            return None
+        return sp.capture_min_prompt_position
 
     def is_finished(self) -> bool:
         return RequestStatus.is_finished(self.status)
