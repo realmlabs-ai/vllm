@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# A2 engine-level suite, from a clean checkout of the test branch.
+# Usage: run_a2.sh <cand_venv> <fork_venv> <qwen_snapshot> <llama_snapshot> <steer_v2.json> \
+#                  <probes_dir> <artifact_dir> [extra pytest args]
+# <fork_venv> is the rebuilt R-fork (mls_research docs/vllm/setup.md); both venvs on this host.
+# Every path is an argument: nothing is read from $HOME, nothing is downloaded (HF_HUB_OFFLINE=1).
+set -euo pipefail
+CAND=$1 FORK=$2 QWEN=$3 LLAMA=$4 RANK=$5 PROBES=$6 ART=$7
+shift 7
+cd "$(git rev-parse --show-toplevel)"
+mkdir -p "$ART"
+export HF_HUB_OFFLINE=1
+# C20: native libraries, from a neutral cwd
+(cd /tmp && "$CAND/bin/python" -P -s "$OLDPWD/tests/a2_parity/native_libs.py" "$ART/c20_cand.json")
+exec "$CAND/bin/python" -m pytest -p no:cacheprovider -o addopts="" tests/a2_parity -v \
+  --a2-artifact-dir "$ART" --a2-model-snapshot "$QWEN" --a2-llama-snapshot "$LLAMA" \
+  --a2-ranking "$RANK" --a2-probes-dir "$PROBES" \
+  --a2-candidate-python "$CAND/bin/python" --a2-reference-python "$FORK/bin/python" "$@"
