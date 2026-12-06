@@ -66,6 +66,8 @@ def serve(
         **os.environ,
         "HF_HUB_OFFLINE": "1",
         "PYTHONSAFEPATH": "1",
+        # as an activated venv: the arm's own tools (ninja for FlashInfer JIT) lead
+        "PATH": f"{os.path.dirname(python)}{os.pathsep}{os.environ.get('PATH', '')}",
         **(env or {}),
     }
     argv = [
