@@ -49,6 +49,23 @@ def test_sync_verifies_every_file_and_records_bulk_by_hash_only(tree, tmp_path, 
     assert "16_post_block.bin" in bulk, "but their hashes are recorded"
 
 
+def test_bulk_roots_nested_under_a_stage_dir_are_hashed_not_copied(tree, tmp_path):
+    """A killed run leaves ``stage-*/a2-cap-*/**/*.bin.tmp``; rsync and the manifest must agree on it."""
+    nested = tree / "stage-c1" / "a2-cap-y" / "a2" / "c1" / "0_pre_attn.bin.tmp"
+    nested.parent.mkdir(parents=True)
+    nested.write_bytes(b"\x02" * 64)
+    (tree / "stage-c1" / "c1.log").write_text("boot\n")
+    dest = tmp_path / "out"
+    assert run(tree, dest) == 0
+    assert (dest / "data" / "stage-c1" / "c1.log").exists()
+    assert not (dest / "data" / "stage-c1" / "a2-cap-y").exists()
+    assert (
+        "stage-c1/a2-cap-y/a2/c1/0_pre_attn.bin.tmp"
+        in (dest / "bulk-manifest.s1.txt").read_text()
+    )
+    assert persist.is_bulk("s/a2-gate-z/f.bin") and not persist.is_bulk("s/a2-cap-y")
+
+
 def test_include_bulk_copies_the_captures(tree, tmp_path):
     dest = tmp_path / "out"
     assert run(tree, dest, "--include-bulk") == 0

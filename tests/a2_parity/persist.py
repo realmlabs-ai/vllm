@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import fnmatch
 import hashlib
 import json
 import os
@@ -38,6 +39,12 @@ from pathlib import Path
 DEFAULT_ROOT = Path("/home/akash/piotrm-summon-implementation/work/A2-results/x86")
 BULK = ("a2-cap-*", "a2-gate-*")
 UTC = dt.UTC
+
+
+def is_bulk(path: str) -> bool:
+    """True when a directory component of ``path`` (at any depth) names a bulk capture root;
+    the same rule as rsync's unanchored ``--exclude``."""
+    return any(fnmatch.fnmatch(d, b) for d in Path(path).parts[:-1] for b in BULK)
 
 
 class PersistError(RuntimeError):
@@ -126,12 +133,12 @@ def source_manifest(
 ) -> dict[str, str]:
     """sha256 of every file of the transfer set (or, with ``bulk_only``, of the bulk roots) on the source."""
     if bulk_only:
-        pred = " -o ".join(f"-path './{b}/*'" for b in BULK)
+        pred = " -o ".join(f"-path '*/{b}/*'" for b in BULK)
         find = f"find . -type f \\( {pred} \\) -print0"
     elif include_bulk:
         find = "find . -type f -print0"
     else:
-        pred = " ".join(f"! -path './{b}/*'" for b in BULK)
+        pred = " ".join(f"! -path '*/{b}/*'" for b in BULK)
         find = f"find . -type f {pred} -print0"
     inner = (
         f"cd {shlex.quote(src)} && {find} | LC_ALL=C sort -z | xargs -0 -r sha256sum"
@@ -190,11 +197,7 @@ def sync(a: argparse.Namespace) -> dict:
         (dest / f"bulk-manifest.{a.stage}.txt").write_text(
             "".join(f"{h}  {p}\n" for p, h in sorted(bulk.items()))
         )
-        cpy_m = {
-            k: v
-            for k, v in cpy_m.items()
-            if not k.startswith(tuple(b.rstrip("*") for b in BULK))
-        }
+        cpy_m = {k: v for k, v in cpy_m.items() if not is_bulk(k)}
     d = diff(src_m, cpy_m)
     ok = not any(d.values())
     receipt = {
@@ -225,11 +228,7 @@ def verify_final(a: argparse.Namespace) -> dict:
     src_m = source_manifest(a.host, a.src, a.ssh_opts, final["include_bulk"])
     cpy_m = local_manifest(dest / "data")
     if not final["include_bulk"]:
-        cpy_m = {
-            k: v
-            for k, v in cpy_m.items()
-            if not k.startswith(tuple(b.rstrip("*") for b in BULK))
-        }
+        cpy_m = {k: v for k, v in cpy_m.items() if not is_bulk(k)}
     d = diff(src_m, cpy_m)
     cur = manifest_digest(src_m)
     ok = cur == final["manifest_sha256"] and not any(d.values())
