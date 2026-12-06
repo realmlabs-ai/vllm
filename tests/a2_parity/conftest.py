@@ -30,6 +30,8 @@ PROD_GRAPHSAFE = ",".join(
     ]
     + [f"{layer}:pre_attn" for layer in range(1, 32)]
 )
+CANDIDATE_COMMIT = "0c0162f9546ec5b8834570153ba274d9ca1cc9d4"
+REFERENCE_COMMIT = "4760baf306cf"  # R-fork build
 LLAMA_GRAPHSAFE = (
     "17:pre_attn,20:pre_attn,21:pre_attn,31:post_norm,31:post_attn,31:mlp_out"
 )

@@ -139,3 +139,23 @@ def test_child_flag_assertion_reads_the_recorded_command_line(tmp_path):
         assert_child_flags(
             record(LLAMA_GRAPHSAFE.split(","), True), LLAMA_GRAPHSAFE, False
         )
+
+
+def test_engine_build_is_read_from_the_boot_line(tmp_path):
+    import pytest
+
+    log = tmp_path / "e.log"
+    log.write_text(
+        "(EngineCore pid=1) INFO core.py:158] Initializing a V1 LLM engine (v0.1.dev26890+g0c0162f95) with config\n"
+    )
+    assert logparse.engine_commit(log) == "0c0162f95"
+    logparse.assert_build(log, "0c0162f9546ec5b8834570153ba274d9ca1cc9d4")
+    with pytest.raises(AssertionError):  # the fork arm must not boot the candidate tree
+        logparse.assert_build(log, "4760baf306cf")
+
+
+def test_servers_are_launched_without_the_working_directory_on_the_path():
+    from tests.a2_parity import server
+
+    src = Path(server.__file__).read_text()
+    assert '"-P",' in src and src.index('"-P",') < src.index('"-m",')

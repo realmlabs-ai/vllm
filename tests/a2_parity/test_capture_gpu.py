@@ -23,7 +23,12 @@ import pytest
 
 from tests.a2_parity import captures as cap
 from tests.a2_parity import client, fixtures, logparse
-from tests.a2_parity.conftest import LLAMA_GRAPHSAFE, PROD_GRAPHSAFE
+from tests.a2_parity.conftest import (
+    CANDIDATE_COMMIT,
+    LLAMA_GRAPHSAFE,
+    PROD_GRAPHSAFE,
+    REFERENCE_COMMIT,
+)
 from tests.a2_parity.distance import cos_p1, rel_fro
 from tests.a2_parity.server import assert_child_flags, http_json, serve
 
@@ -105,6 +110,10 @@ def eager_arms(
             art_dir / f"c1_{arm}.log",
             server_env,
         ) as base:
+            logparse.assert_build(
+                art_dir / f"c1_{arm}.log",
+                CANDIDATE_COMMIT if arm == "cand" else REFERENCE_COMMIT,
+            )
             out[arm] = {
                 n: cap.capture(base, root, f"c1-{arm}-{n}", fixtures.f1(probes_dir, n))
                 for n in ("short", "long")
@@ -225,6 +234,9 @@ def test_c2_graph_vs_eager(
                         if r > REL_FRO:
                             bad.append((name, k, r))
         assert_child_flags(log, PROD_GRAPHSAFE, True)
+        logparse.assert_build(
+            log, CANDIDATE_COMMIT if arm == "cand" else REFERENCE_COMMIT
+        )
         resolved[arm] = {
             "mode": logparse.resolved_graph_mode(log),
             "sizes": logparse.capture_sizes(log),
@@ -582,7 +594,7 @@ def test_c16_llama_private_path(
         ],
     )
     args[args.index(client.SERVED)] = "llama"
-    hooks = {"post_block": [16, 31]}
+    hooks = {"pre_attn": [17], "mlp_out": [31]}  # inside the six graph-safe keys
     with serve(candidate_python, args, art_dir / "c16.log", server_env) as base:
         body = {
             "model": "llama",
@@ -608,14 +620,14 @@ def test_c16_llama_private_path(
     rows = cap.load(root, "c16", hooks)
     recorder.add(
         "C16",
-        rows=int(rows.arrays[(16, "post_block")].shape[0]),
-        zero_rows=cap.zero_rows(rows.arrays[(16, "post_block")]),
+        rows=int(rows.arrays[(17, "pre_attn")].shape[0]),
+        zero_rows=cap.zero_rows(rows.arrays[(17, "pre_attn")]),
         transformers_fallback="TransformersForCausalLM" in log,
     )
     assert "TransformersForCausalLM" not in log, (
         "Llama served via the Transformers fallback"
     )
-    assert cap.zero_rows(rows.arrays[(16, "post_block")]) == 0
+    assert cap.zero_rows(rows.arrays[(17, "pre_attn")]) == 0
 
 
 @pytest.mark.a2_stop

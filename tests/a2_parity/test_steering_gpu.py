@@ -18,6 +18,7 @@ import uuid
 import pytest
 
 from tests.a2_parity import client, logparse
+from tests.a2_parity.conftest import CANDIDATE_COMMIT, REFERENCE_COMMIT
 from tests.a2_parity.server import serve
 
 pytestmark = pytest.mark.a2_gpu
@@ -87,6 +88,7 @@ def candidate_outputs(
         art_dir / f"candidate_{graph_mode}.log",
         server_env,
     ) as base:
+        logparse.assert_build(art_dir / f"candidate_{graph_mode}.log", CANDIDATE_COMMIT)
         return _outputs(base)
 
 
@@ -106,6 +108,7 @@ def reference_outputs(
         art_dir / f"reference_{graph_mode}.log",
         server_env,
     ) as base:
+        logparse.assert_build(art_dir / f"reference_{graph_mode}.log", REFERENCE_COMMIT)
         return _outputs(base)
 
 

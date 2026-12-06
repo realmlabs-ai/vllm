@@ -26,6 +26,21 @@ def resolved_graph_mode(log: Path) -> str:
     return m[-1]
 
 
+def engine_commit(log: Path) -> str:
+    """Commit the engine was built from, from the ``+g<sha>`` of its boot line."""
+    m = re.findall(r"Initializing a V1 LLM engine \(v[^)]*\+g([0-9a-f]+)", _read(log))
+    if not m:
+        raise AssertionError(f"no engine version line in {log}")
+    return m[-1]
+
+
+def assert_build(log: Path, commit: str) -> None:
+    got = engine_commit(log)
+    assert got.startswith(commit[: len(got)]) or commit.startswith(got), (
+        f"{Path(log).name}: engine built from {got}, expected {commit}"
+    )
+
+
 def capture_sizes(log: Path) -> list[int]:
     m = re.findall(r"cudagraph_capture_sizes['\"=:\s]+\[([0-9,\s]+)\]", _read(log))
     if not m:

@@ -63,6 +63,7 @@ def serve(
     full_env = {**os.environ, "HF_HUB_OFFLINE": "1", **(env or {})}
     argv = [
         python,
+        "-P",  # keep the working directory (the candidate tree) off sys.path
         "-m",
         "vllm.entrypoints.openai.api_server",
         "--host",
