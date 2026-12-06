@@ -272,9 +272,10 @@ def test_c3_no_stale_or_empty_rows(
     positions captured, so padded decode graphs run too. Exact bounds.
 
     A row repeating at the same prompt position in another request is legitimate only when both
-    requests share every token up to and including that position. Row counts must follow one
-    convention across all requests: prompt + generated, or prompt + generated - 1 (the last sampled
-    token is never forwarded); any other count, or a mix, is a violation.
+    requests share every token up to and including that position. Row counts must equal
+    prompt + generated - 1 for every request: the last sampled token is never run through the
+    model, so it has no row (matrix owner). Any other count is a violation, including a phantom
+    extra row.
     """
     hooks = {"pre_attn": [17], "post_block": [16]}
     msgs = fixtures.f5_variants(probes_dir, max(CONCURRENCY))
@@ -316,12 +317,10 @@ def test_c3_no_stale_or_empty_rows(
                     viol["zero_rows"] += cap.zero_rows(a)
                     delta = a.shape[0] - len(toks[i]) - rows.completion_tokens
                     conventions.add(delta)
-                    if rows.completion_tokens != GENERATED or delta not in (0, -1):
+                    if rows.completion_tokens != GENERATED or delta != -1:
                         viol["row_count"] += 1
                     for pos, row in enumerate(a):
                         seen.setdefault((k, row.tobytes()), []).append((i, pos))
-    if len(conventions) > 1:
-        viol["row_count"] += 1
     for occ in seen.values():
         if len({pos for _, pos in occ}) > 1:
             viol["same_row_other_position"] += 1
