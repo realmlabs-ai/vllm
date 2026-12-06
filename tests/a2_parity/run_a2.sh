@@ -10,6 +10,14 @@ shift 7
 cd "$(git rev-parse --show-toplevel)"
 mkdir -p "$ART"
 export HF_HUB_OFFLINE=1
+# The run must execute the frozen candidate: HEAD is the candidate SHA and tracked files are clean (the
+# harness is overlaid as untracked files; see STAGING.md). A2_ALLOW_ANY_HEAD=1 is for CPU self-checks only.
+CANDIDATE=${A2_CANDIDATE_SHA:-0c0162f9546ec5b8834570153ba274d9ca1cc9d4}
+if [ "${A2_ALLOW_ANY_HEAD:-0}" != 1 ]; then
+  [ "$(git rev-parse HEAD)" = "$CANDIDATE" ] || { echo "HEAD is not the candidate $CANDIDATE" >&2; exit 2; }
+  [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "tracked files are modified" >&2; exit 2; }
+fi
+"$CAND/bin/python" -P -c "import vllm; print('vllm resolves to', vllm.__file__)"
 # C20: native libraries, from a neutral cwd
 (cd /tmp && "$CAND/bin/python" -P -s "$OLDPWD/tests/a2_parity/native_libs.py" "$ART/c20_cand.json")
 exec "$CAND/bin/python" -m pytest -p no:cacheprovider -o addopts="" tests/a2_parity -v \
