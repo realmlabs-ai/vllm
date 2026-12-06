@@ -17,7 +17,20 @@ import pytest
 
 from tests.a2_parity import budget, env, matrix
 
-PROD_GRAPHSAFE = (
+# Production Qwen child (GH200 prod command line, matrix owner 2026-12-06): 17/20/21 pre_attn, the final-block PII
+# taps at layer 31, and pre_attn at every layer 1-31 for lens_streaming: 37 keys (three repeat). Llama gets the six.
+PROD_GRAPHSAFE = ",".join(
+    [
+        "17:pre_attn",
+        "20:pre_attn",
+        "21:pre_attn",
+        "31:post_norm",
+        "31:post_attn",
+        "31:mlp_out",
+    ]
+    + [f"{layer}:pre_attn" for layer in range(1, 32)]
+)
+LLAMA_GRAPHSAFE = (
     "17:pre_attn,20:pre_attn,21:pre_attn,31:post_norm,31:post_attn,31:mlp_out"
 )
 
@@ -53,7 +66,7 @@ def pytest_addoption(parser):
     g.addoption(
         "--a2-graphsafe-keys",
         default=PROD_GRAPHSAFE,
-        help="comma list for --capture-graphsafe-key (prod passes these six)",
+        help="comma list for --capture-graphsafe-key (prod Qwen child: 37 keys)",
     )
     g.addoption(
         "--a2-batch-invariant",
@@ -213,9 +226,11 @@ def probes_dir(request):
 
 
 @pytest.fixture(scope="session")
-def graphsafe_flags(request):
+def graphsafe_flags(request, ranking_path):
+    """The production Qwen child's capture and steering flags: graph-safe keys and the ranking."""
     keys = [k for k in request.config.getoption("--a2-graphsafe-keys").split(",") if k]
-    return [x for k in keys for x in ("--capture-graphsafe-key", k)]
+    flags = [x for k in keys for x in ("--capture-graphsafe-key", k)]
+    return [*flags, "--neuron-steering-ranking", ranking_path]
 
 
 @pytest.fixture(scope="session")

@@ -61,18 +61,20 @@ def serve(
     port = free_port()
     log_path.parent.mkdir(parents=True, exist_ok=True)
     full_env = {**os.environ, "HF_HUB_OFFLINE": "1", **(env or {})}
+    argv = [
+        python,
+        "-m",
+        "vllm.entrypoints.openai.api_server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        *args,
+    ]
+    log_path.with_name(log_path.name + ".cmdline.json").write_text(json.dumps(argv))
     with open(log_path, "wb") as log:
         proc = subprocess.Popen(
-            [
-                python,
-                "-m",
-                "vllm.entrypoints.openai.api_server",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(port),
-                *args,
-            ],
+            argv,
             stdout=log,
             stderr=subprocess.STDOUT,
             env=full_env,
@@ -116,3 +118,24 @@ def serve(
 
 def python_executable() -> str:
     return sys.executable
+
+
+def child_flags(log_path: Path) -> tuple[list[str], bool]:
+    """Sorted graph-safe keys and whether the steering ranking flag is present, from the
+    command line ``serve`` recorded for ``log_path``."""
+    argv = json.loads(log_path.with_name(log_path.name + ".cmdline.json").read_text())
+    keys = [
+        argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "--capture-graphsafe-key"
+    ]
+    return sorted(keys), "--neuron-steering-ranking" in argv
+
+
+def assert_child_flags(log_path: Path, keys: str, steering: bool) -> None:
+    """The child carries exactly the comma list ``keys`` (repeats kept) and the steering
+    flag iff ``steering``."""
+    want = sorted(k for k in keys.split(",") if k)
+    got = child_flags(log_path)
+    assert got == (want, steering), (
+        f"{log_path.name}: child flags {got[0]} steering={got[1]}, "
+        f"required {want} steering={steering}"
+    )

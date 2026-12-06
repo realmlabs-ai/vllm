@@ -23,8 +23,9 @@ import pytest
 
 from tests.a2_parity import captures as cap
 from tests.a2_parity import client, fixtures, logparse
+from tests.a2_parity.conftest import LLAMA_GRAPHSAFE, PROD_GRAPHSAFE
 from tests.a2_parity.distance import cos_p1, rel_fro
-from tests.a2_parity.server import http_json, serve
+from tests.a2_parity.server import assert_child_flags, http_json, serve
 
 pytestmark = pytest.mark.a2_gpu
 
@@ -223,6 +224,7 @@ def test_c2_graph_vs_eager(
                         res[f"{name}/{k[0]}_{k[1]}"] = r
                         if r > REL_FRO:
                             bad.append((name, k, r))
+        assert_child_flags(log, PROD_GRAPHSAFE, True)
         resolved[arm] = {
             "mode": logparse.resolved_graph_mode(log),
             "sizes": logparse.capture_sizes(log),
@@ -569,7 +571,16 @@ def test_c16_llama_private_path(
     snap = request.config.getoption("--a2-llama-snapshot")
     if not snap:
         pytest.skip("--a2-llama-snapshot not given")
-    args = _args(snap, root, "graph")
+    args = _args(
+        snap,
+        root,
+        "graph",
+        extra=[
+            x
+            for k in LLAMA_GRAPHSAFE.split(",")
+            for x in ("--capture-graphsafe-key", k)
+        ],
+    )
     args[args.index(client.SERVED)] = "llama"
     hooks = {"post_block": [16, 31]}
     with serve(candidate_python, args, art_dir / "c16.log", server_env) as base:
@@ -592,6 +603,7 @@ def test_c16_llama_private_path(
         assert (
             status == 200 and out["capture_results"]["filesystem"]["status"] == "ok"
         ), out
+    assert_child_flags(art_dir / "c16.log", LLAMA_GRAPHSAFE, False)
     log = (art_dir / "c16.log").read_text(errors="replace")
     rows = cap.load(root, "c16", hooks)
     recorder.add(

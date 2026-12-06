@@ -11,6 +11,8 @@ from pathlib import Path
 import numpy as np
 
 from tests.a2_parity import distance, env, logparse, matrix
+from tests.a2_parity.conftest import LLAMA_GRAPHSAFE, PROD_GRAPHSAFE
+from tests.a2_parity.server import assert_child_flags, child_flags
 
 HERE = Path(__file__).parent
 
@@ -89,3 +91,51 @@ def test_logparse_block_size_falls_back_without_a_hybrid_line(tmp_path):
     log = tmp_path / "llama.log"
     log.write_text("config: 'block_size': 16\n")
     assert logparse.block_size(log) == 16
+
+
+def test_prod_qwen_graphsafe_set_is_the_37_matrix_keys():
+    keys = PROD_GRAPHSAFE.split(",")
+    assert len(keys) == 37 and len(set(keys)) == 34
+    assert {f"{n}:pre_attn" for n in range(1, 32)} <= set(keys)
+    assert (
+        keys[:6] == LLAMA_GRAPHSAFE.split(",") and len(LLAMA_GRAPHSAFE.split(",")) == 6
+    )
+
+
+def test_child_flag_assertion_reads_the_recorded_command_line(tmp_path):
+    import json
+
+    import pytest
+
+    def record(keys, steering):
+        argv = [
+            "py",
+            "-m",
+            "x",
+            *[a for k in keys for a in ("--capture-graphsafe-key", k)],
+        ]
+        if steering:
+            argv += ["--neuron-steering-ranking", "r.json"]
+        (tmp_path / "a.log.cmdline.json").write_text(json.dumps(argv))
+        return tmp_path / "a.log"
+
+    log = record(PROD_GRAPHSAFE.split(","), True)
+    assert child_flags(log)[1] is True
+    assert_child_flags(log, PROD_GRAPHSAFE, True)
+    with pytest.raises(
+        AssertionError
+    ):  # six keys or a missing ranking is not the prod child
+        assert_child_flags(
+            record(LLAMA_GRAPHSAFE.split(","), True), PROD_GRAPHSAFE, True
+        )
+    with pytest.raises(AssertionError):
+        assert_child_flags(
+            record(PROD_GRAPHSAFE.split(","), False), PROD_GRAPHSAFE, True
+        )
+    assert_child_flags(
+        record(LLAMA_GRAPHSAFE.split(","), False), LLAMA_GRAPHSAFE, False
+    )
+    with pytest.raises(AssertionError):
+        assert_child_flags(
+            record(LLAMA_GRAPHSAFE.split(","), True), LLAMA_GRAPHSAFE, False
+        )
