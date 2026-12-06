@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import threading
 import time
 
@@ -165,3 +166,17 @@ def test_hold_records_a_command_as_a_busy_interval(monkeypatch):
         assert any(
             e["ev"] == "start" and e["name"] == "hold:arm" for e in budget.read_events()
         )
+
+
+def test_report_lists_each_interval_with_its_duration(capsys, monkeypatch):
+    import runpy
+    import sys
+
+    with budget.interval("tests/a2_parity/test_capture_gpu.py::test_c3"):
+        time.sleep(0.05)
+    monkeypatch.setattr(sys, "argv", [budget.__file__, "report"])
+    runpy.run_path(budget.__file__, run_name="__main__")
+    out = json.loads(capsys.readouterr().out)
+    (row,) = out["busy_intervals"]
+    assert row["name"].endswith("test_c3") and row["seconds"] >= 0.05
+    assert out["budget_stops"] == [] and out["max_busy_hours"] == 24.0

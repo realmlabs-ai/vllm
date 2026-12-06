@@ -277,6 +277,21 @@ if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
     if cmd == "status":
         print(json.dumps(status(), indent=1))
+    elif (
+        cmd == "report"
+    ):  # per-interval evidence: one line per busy interval, with the merged total
+        now = time.time()
+        ev = read_events()
+        rows = [
+            {"name": n, "start": s0, "stop": s1, "seconds": round(s1 - s0, 3)}
+            for s0, s1, n in sorted(intervals(ev, now))
+        ]
+        stops = [e["name"] for e in ev if e["ev"] == "budget_stop"]
+        print(
+            json.dumps(
+                {**status(now), "busy_intervals": rows, "budget_stops": stops}, indent=1
+            )
+        )
     elif cmd == "check":  # exit 0 while budget remains, 4 when spent
         s = status()
         print(json.dumps(s))
