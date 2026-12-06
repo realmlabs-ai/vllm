@@ -114,15 +114,39 @@ child comes from `VLLM_CHILD_PYTHON`. Production child and service settings (rea
 
 1. Fingerprint both environments (`env.fingerprint`, freeze hashes, `.so` hashes). 2. C20, then C1-C4 (C3 sweeps concurrency 1, 2, 3, 5, 8, 17, 33, 64 with `max_num_seqs` 64). 3. C5-C8, then C9-C13. 4. C14-C17, then C18
 (`pristine_regression.py` with a pristine `77b6d4ea` checkout and its own venv). 5. Steering S1-S7: S1-S6 with `run_a2.sh -k steering or gate`, in both
-`--a2-batch-invariant` and default mode, piecewise and FULL; S7 `dev_check.py` against a live MLS (`run_a2.sh` fails if S7 did not run). 6. Fingerprint both environments again and compare.
+`--a2-batch-invariant` and default mode, piecewise and FULL; S7 `dev_check.py` against a live MLS (`run_a2.sh` fails if S7 did not run). 6. Fingerprint both environments again and compare. Persist after every stage (section 7).
 
 An `a2_stop` row failing (C3, C7, C12, C17) ends the run and goes to the owner. Any other bound exceeded: finish the stage, then send the numbers to the
 owner; nothing is auto-accepted. A base divergence in S2 stops the steered rows and goes to `piotrm-mls-steering` with the first divergence index.
 
-## 7. Receipts and teardown
+## 7. Off-host persistence and teardown (the host's NVMe is ephemeral)
 
-Collect `a2_run.json` (+ `.sha256`), `c20_*.json`, server logs, the model hash manifests and the freeze files into the artifact directory and hash the set.
-Record a manifest in checklist item #5 with exact commands. At the end: stop servers, delete `$A2/env`, `$A2/src` and the staged weights this run created
+Everything under `$A2/art` (a2_run.json, c20_*.json, server logs, the model hash manifests, freeze files, `budget.jsonl`) must reach the worker's
+durable directory before the host is torn down. The coordinator runs `tests/a2_parity/persist.py` **from the worker**, never on the host
+(rsync/ssh in; stdlib only). Run id `<id>` is chosen once per host window, e.g. `x86-gpu1-20261206`; results land in
+`/home/akash/piotrm-summon-implementation/work/A2-results/x86/<id>/` (`data/`, `receipts/`, `bulk-manifest.<stage>.txt`, `FINAL_OK.json`).
+
+```bash
+cd /home/akash/piotrm-summon-implementation/work/vllm   # the harness checkout (test branch)
+# after EACH run stage (preflight, C20, C1-C4, C5-C8, C9-C13, C14-C17, C18, S1-S7):
+python -P tests/a2_parity/persist.py sync --host "$H" --src "$A2/art" --run-id <id> --stage <stage-name>
+# last copy, with servers stopped and the budget ledger closed:
+python -P tests/a2_parity/persist.py sync --host "$H" --src "$A2/art" --run-id <id> --stage final --final
+# REQUIRED immediately before teardown: exit 0 only if the host's artifacts, FINAL_OK.json and the local copy still agree
+python -P tests/a2_parity/persist.py verify-final --host "$H" --src "$A2/art" --run-id <id>
+```
+Each `sync` does: preflight (source size of the transfer set from an rsync dry run, plus a margin, `--margin-gib` default 5, against free space at the
+destination) -> `rsync -a --partial --partial-dir=.rsync-partial` (resumable: rerun the same command after an interruption) -> sha256 manifest of every
+source file and every copied file -> exact comparison -> a receipt in `receipts/<stage>-<utc>.json` (files, source bytes, free space, manifest sha256,
+verified, the command line). It exits 6 on a short disk, an rsync error, or any missing, extra or differing file. Pass `--ssh-opts "-i <key>"` (or set
+`A2_SSH_OPTS`) for the host key. **Teardown is refused unless `verify-final` has exited 0 within the same session**; it also exits 6 when the host changed
+after the final copy.
+
+Bulk raw captures (`a2-cap-*`, `a2-gate-*` roots under `$A2/art`) can be tens of GB, so by default they are not copied: their per-file sha256 and sizes are
+(`bulk-manifest.<stage>.txt`), which is what the receipts and the owners' comparisons need. Add `--include-bulk` to copy them too (the preflight then sizes them).
+Syncing while servers still write files can fail the hash comparison; rerun once they are idle.
+
+Then record a manifest in checklist item #5 with exact commands. At the end: stop servers, delete `$A2/env`, `$A2/src` and the staged weights this run created
 (record what was deleted and where), and report the host as idle. No A3 canary, restart, merge or live change.
 
 ## 8. aarch64 GH200 differences
