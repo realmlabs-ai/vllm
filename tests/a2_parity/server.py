@@ -60,7 +60,14 @@ def serve(
     budget.require_idle()
     port = free_port()
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    full_env = {**os.environ, "HF_HUB_OFFLINE": "1", **(env or {})}
+    # PYTHONSAFEPATH also covers the server's own subprocesses (the registry inspects
+    # architectures with ``python -m``), which -P on this command line does not
+    full_env = {
+        **os.environ,
+        "HF_HUB_OFFLINE": "1",
+        "PYTHONSAFEPATH": "1",
+        **(env or {}),
+    }
     argv = [
         python,
         "-P",  # keep the working directory (the candidate tree) off sys.path

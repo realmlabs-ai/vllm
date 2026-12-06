@@ -159,3 +159,4 @@ def test_servers_are_launched_without_the_working_directory_on_the_path():
 
     src = Path(server.__file__).read_text()
     assert '"-P",' in src and src.index('"-P",') < src.index('"-m",')
+    assert '"PYTHONSAFEPATH": "1"' in src, "subprocesses of the server need it too"
