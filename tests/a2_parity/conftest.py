@@ -10,11 +10,12 @@ CPU self-checks run anywhere. Nothing here downloads weights: pass cached snapsh
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
 
-from tests.a2_parity import env, matrix
+from tests.a2_parity import budget, env, matrix
 
 PROD_GRAPHSAFE = (
     "17:pre_attn,20:pre_attn,21:pre_attn,31:post_norm,31:post_attn,31:mlp_out"
@@ -68,6 +69,8 @@ def pytest_addoption(parser):
 
 
 def pytest_configure(config):
+    art = Path(config.getoption("--a2-artifact-dir")).resolve()
+    os.environ.setdefault("A2_BUDGET_FILE", str(art / "budget.jsonl"))
     config.addinivalue_line("markers", "a2_gpu: needs a CUDA GPU and cached weights")
     config.addinivalue_line(
         "markers", "a2_stop: exact-bound row; a failure ends the run"
@@ -78,6 +81,11 @@ def pytest_configure(config):
 def pytest_runtest_makereport(item, call):
     outcome = yield
     rep = outcome.get_result()
+    stop = call.excinfo is not None and call.excinfo.errisinstance(
+        (budget.BudgetExhausted, budget.GpuNotIdle)
+    )
+    if rep.failed and stop:
+        item.session.shouldstop = f"{call.excinfo.value}: the run stops here"
     if rep.when == "call" and rep.failed and "a2_stop" in item.keywords:
         item.session.shouldstop = (
             f"exact-bound row failed: {item.nodeid}; send to the owner"
@@ -100,6 +108,24 @@ def pytest_collection_modifyitems(config, items):
     for it in items:
         if "a2_gpu" in it.keywords:
             it.add_marker(skip)
+
+
+@pytest.fixture(autouse=True)
+def _busy_interval(request):
+    """Every GPU case is a busy interval; the run stops when the budget is spent."""
+    if "a2_gpu" not in request.keywords or not _has_cuda():
+        yield
+        return
+    try:
+        budget.check()
+    except budget.BudgetExhausted as e:
+        pytest.exit(str(e), returncode=4)
+    # a case that starts no server of its own (op test, HF reference) must still not run on a GPU
+    # that other work holds; when our own server is already up its interval is open and covers us
+    with budget.interval(
+        request.node.nodeid, idle_check=budget.active_intervals() == 0
+    ):
+        yield
 
 
 class Recorder:
@@ -132,6 +158,8 @@ def recorder(request, art_dir):
         if v and Path(v).is_file()
     }
     payload = {
+        "budget": budget.status(),
+        "budget_ledger": str(budget.ledger_path()),
         "fingerprint": env.fingerprint(extra_files=extra),
         "cases": rec.rows,
         "batch_invariant": bool(request.config.getoption("--a2-batch-invariant")),

@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -15,6 +16,8 @@ import urllib.error
 import urllib.request
 from collections.abc import Iterator
 from pathlib import Path
+
+from tests.a2_parity import budget
 
 
 def free_port() -> int:
@@ -53,6 +56,8 @@ def serve(
     ``python`` selects the interpreter, so the same code can launch the candidate build
     and the reference build (separate venvs) on the same GPU type.
     """
+    budget.check()
+    budget.require_idle()
     port = free_port()
     log_path.parent.mkdir(parents=True, exist_ok=True)
     full_env = {**os.environ, "HF_HUB_OFFLINE": "1", **(env or {})}
@@ -74,29 +79,39 @@ def serve(
             start_new_session=True,
         )
     base = f"http://127.0.0.1:{port}"
-    try:
-        deadline = time.time() + ready_timeout
-        while time.time() < deadline:
-            if proc.poll() is not None:
-                raise RuntimeError(
-                    f"server exited early (rc={proc.returncode}); see {log_path}"
-                )
-            try:
-                with urllib.request.urlopen(base + "/health", timeout=5):
-                    break
-            except Exception:
-                time.sleep(3)
-        else:
-            raise TimeoutError(f"server not ready in {ready_timeout}s; see {log_path}")
-        yield base
-    finally:
+
+    def stop_server() -> None:
+        """Stop the whole process group so the GPU is released."""
         if proc.poll() is None:
-            proc.terminate()
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGTERM)
             try:
                 proc.wait(timeout=60)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
+
+    with budget.interval(f"server:{log_path.name}", on_exhausted=stop_server):
+        try:
+            deadline = time.time() + ready_timeout
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    raise RuntimeError(
+                        f"server exited early (rc={proc.returncode}); see {log_path}"
+                    )
+                try:
+                    with urllib.request.urlopen(base + "/health", timeout=5):
+                        break
+                except Exception:
+                    time.sleep(3)
+            else:
+                raise TimeoutError(
+                    f"server not ready in {ready_timeout}s; see {log_path}"
+                )
+            yield base
+        finally:
+            stop_server()
 
 
 def python_executable() -> str:

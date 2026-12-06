@@ -18,6 +18,14 @@ if [ "${A2_ALLOW_ANY_HEAD:-0}" != 1 ]; then
   [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "tracked files are modified" >&2; exit 2; }
 fi
 "$CAND/bin/python" -P -c "import vllm; print('vllm resolves to', vllm.__file__)"
+# GPU budget (Piotr: 16-24 busy GPU-hours over 3-4 working days): the ledger lives with the artifacts and survives
+# restarts. Stop here if it is spent, and refuse to start unless the GPU is idle (no compute process, memory
+# <= A2_IDLE_MEM_MIB; utilization is not part of the check).
+export A2_BUDGET_FILE="${A2_BUDGET_FILE:-$ART/budget.jsonl}"
+BUDGET="$CAND/bin/python -P $PWD/tests/a2_parity/budget.py"
+$BUDGET status
+$BUDGET check || { echo "A2 budget is spent: not starting" >&2; exit 4; }
+$BUDGET idle || { echo "GPU is not idle: not starting" >&2; exit 5; }
 # C20: native libraries, from a neutral cwd
 (cd /tmp && "$CAND/bin/python" -P -s "$OLDPWD/tests/a2_parity/native_libs.py" "$ART/c20_cand.json")
 rc=0
@@ -25,6 +33,7 @@ rc=0
   --a2-artifact-dir "$ART" --a2-model-snapshot "$QWEN" --a2-llama-snapshot "$LLAMA" \
   --a2-ranking "$RANK" --a2-probes-dir "$PROBES" \
   --a2-candidate-python "$CAND/bin/python" --a2-reference-python "$FORK/bin/python" "$@" || rc=$?
+$BUDGET status
 # A skipped S7 (dev_check needs --a2-mls-url/--a2-child-url) is not a pass: report it and fail the run.
 "$CAND/bin/python" -P - "$ART/a2_run.json" <<'PY' || rc=3
 import json, sys

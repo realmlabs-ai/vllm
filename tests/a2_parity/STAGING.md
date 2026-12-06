@@ -24,6 +24,21 @@ directory; a step that fails stops and is reported, not worked around.
 (weights about 40 GB, three venvs about 30 GB, artifacts). `uv --version`; Python 3.12 via `uv python install 3.12` into `$A2/.uv-python`.
 Record the output as the host fingerprint. Stop if a GPU process is present or memory is not idle.
 
+### GPU budget and idle check (enforced by the runner)
+
+Piotr's approval is 16-24 busy GPU-hours over 3-4 working days. `tests/a2_parity/budget.py` enforces the upper bounds; its docstring is the
+specification. Set `A2_MAX_BUSY_HOURS` (default 24) and, if the queue wants a fixed end, `A2_DEADLINE_UTC`; otherwise the deadline is the end
+(23:59:59 UTC) of the fourth working day (Monday-Friday, no holiday calendar) counted from the first busy interval.
+- **Busy interval:** wall time this suite holds the GPU: every `a2_gpu` case and every server it starts (a server sits on GPU memory between
+  cases). Overlaps are merged. Utilization is recorded as evidence, not counted.
+- **Ledger:** `$A2_BUDGET_FILE` (default `<artifact dir>/budget.jsonl`), append-only, fsynced, with a 30 s heartbeat; it survives restarts, and an
+  interval left open by a crash is closed at its last heartbeat. Keep it with the artifacts and never delete it mid-window.
+- **Stop:** a case or server will not start once the busy hours or the deadline are spent (exit code 4 from `run_a2.sh`); mid-interval a watchdog
+  kills the server's whole process group and records `budget_stop`, and the run ends.
+- **Idle predicate:** no compute process on any GPU and memory in use at most `A2_IDLE_MEM_MIB` (default 512). A process-free GPU showing utilization
+  (for example 24%) is idle. It is checked before every server start and before any case that starts no server; a refusal ends the run (exit 5).
+- Queue commands (stdlib only, no GPU use): `python -P tests/a2_parity/budget.py status|check|idle` (`check` exits 4 when spent, `idle` exits 5 when not idle).
+
 ## 2. Layout and model staging (cached snapshots only: no credential, no network download)
 
 `$A2/{models,env/cand,env/fork,src/candidate,src/mls_ref,src/mls_cand,art,.uv-cache}`; export `HF_HOME=$A2/models`, `HF_HUB_OFFLINE=1`,
