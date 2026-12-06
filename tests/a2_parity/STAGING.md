@@ -37,6 +37,7 @@ specification. Set `A2_MAX_BUSY_HOURS` (default 24) and, if the queue wants a fi
   kills the server's whole process group and records `budget_stop`, and the run ends.
 - **Idle predicate:** no compute process on any GPU and memory in use at most `A2_IDLE_MEM_MIB` (default 512). A process-free GPU showing utilization
   (for example 24%) is idle. It is checked before every server start and before any case that starts no server; a refusal ends the run (exit 5).
+- **MLS arms and anything else holding the GPU** run as `python -P tests/a2_parity/budget.py hold <name> -- <command ...>`, which checks idle, records the command's lifetime as a busy interval, and kills it when the budget is spent (exit 4).
 - Queue commands (stdlib only, no GPU use): `python -P tests/a2_parity/budget.py status|check|idle` (`check` exits 4 when spent, `idle` exits 5 when not idle).
 
 ## 2. Layout and model staging (cached snapshots only: no credential, no network download)

@@ -130,3 +130,38 @@ def test_nested_intervals_track_the_active_count():
         with budget.interval("case"):
             assert budget.active_intervals() == 2
     assert budget.active_intervals() == 0
+
+
+def test_hold_records_a_command_as_a_busy_interval(monkeypatch):
+    import subprocess
+    import sys
+
+    monkeypatch.setattr(
+        budget, "gpu_state", lambda: budget.parse_gpu_state([["0", "0"]], [])
+    )
+    out = subprocess.run(
+        [
+            sys.executable,
+            "-P",
+            budget.__file__,
+            "hold",
+            "arm",
+            "--",
+            sys.executable,
+            "-c",
+            "pass",
+        ],
+        env={
+            **__import__("os").environ,
+            "A2_BUDGET_FILE": str(budget.ledger_path()),
+            "A2_IDLE_WAIT_S": "0",
+        },
+        capture_output=True,
+        text=True,
+    )
+    # the subprocess uses the real nvidia-smi: a busy shared GPU refuses (5), an idle one runs (0)
+    assert out.returncode in (0, 5), out.stderr
+    if out.returncode == 0:
+        assert any(
+            e["ev"] == "start" and e["name"] == "hold:arm" for e in budget.read_events()
+        )

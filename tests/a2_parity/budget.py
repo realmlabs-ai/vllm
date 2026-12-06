@@ -285,5 +285,31 @@ if __name__ == "__main__":
         ok, state = gpu_idle()
         print(json.dumps({"idle": ok, **state}))
         sys.exit(0 if ok else 5)
+    elif (
+        cmd == "hold"
+    ):  # budget.py hold NAME -- COMMAND ...: run a command as a busy interval
+        import signal
+
+        name, argv = sys.argv[2], sys.argv[4:]
+        if sys.argv[3] != "--" or not argv:
+            sys.exit("usage: budget.py hold NAME -- COMMAND [ARGS...]")
+        try:
+            require_idle()
+        except GpuNotIdle as e:
+            print(e)
+            sys.exit(5)
+        proc = subprocess.Popen(argv, start_new_session=True)
+
+        def release() -> None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGTERM)
+
+        try:
+            with interval(f"hold:{name}", on_exhausted=release):
+                rc = proc.wait()
+        except BudgetExhausted as e:
+            print(e)
+            sys.exit(4)
+        sys.exit(rc)
     else:
         sys.exit(f"unknown command {cmd}")
