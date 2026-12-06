@@ -1,0 +1,163 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# ruff: noqa: E501
+"""CPU checks that the A2 suite is internally consistent (no GPU, no weights)."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import numpy as np
+
+from tests.a2_parity import distance, env, logparse, matrix
+from tests.a2_parity.conftest import LLAMA_GRAPHSAFE, PROD_GRAPHSAFE
+from tests.a2_parity.server import assert_child_flags, child_flags
+
+HERE = Path(__file__).parent
+
+
+def test_every_matrix_case_is_recorded_by_some_test():
+    src = "".join(
+        p.read_text() for p in HERE.glob("test_*.py") if p.name != "test_selfcheck.py"
+    )
+    recorded = set(re.findall(r'recorder\.add\(\s*"([A-Za-z0-9_.]+)"', src))
+    missing = matrix.VLLM_ROWS - recorded
+    assert not missing, f"matrix cases with no test: {sorted(missing)}"
+
+
+def test_every_recorded_case_is_a_vllm_row():
+    src = "".join(
+        p.read_text() for p in HERE.glob("test_*.py") if p.name != "test_selfcheck.py"
+    )
+    assert (
+        set(re.findall(r'recorder\.add\(\s*"([A-Za-z0-9_.]+)"', src))
+        <= matrix.VLLM_ROWS
+    )
+
+
+def test_fingerprint_and_artifact_roundtrip(tmp_path):
+    fp = env.fingerprint()
+    assert len(fp["git_head"]) == 40 and fp["freeze_count"] > 0
+    digest = env.write_artifact(tmp_path, "x.json", {"fp": fp})
+    assert digest == env.sha256_file(tmp_path / "x.json")
+
+
+def test_model_identity_hashes_every_weight_and_config_file(tmp_path):
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "model-00001.safetensors").write_bytes(b"abc")
+    (tmp_path / "notes.txt").write_text("ignored")
+    ident = env.model_identity(tmp_path)
+    assert set(ident["files"]) == {"config.json", "model-00001.safetensors"}
+
+
+def test_distance_measures():
+    x = np.random.default_rng(0).standard_normal((50, 16)).astype(np.float32)
+    assert distance.rel_fro(x, x) == 0.0 and distance.cos_p1(x, x) > 0.9999
+    assert abs(distance.rel_fro(x * 1.01, x) - 0.01) < 1e-6
+    bf = (x.view(np.uint32) >> 16).astype(
+        np.uint16
+    )  # truncated bf16 as the reader returns it
+    assert np.allclose(distance.to_float32(bf, "bfloat16"), x, rtol=1e-2)
+
+
+QWEN_LOG = """\
+(EngineCore) config: cudagraph_mode': <CUDAGraphMode.FULL_AND_PIECEWISE: (2, 1)>, 'block_size': 16
+(EngineCore) config: cudagraph_capture_sizes': [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128]
+[interface.py:672] Setting attention block size to 528 tokens to ensure that attention page size is >= mamba page size.
+Profiling CUDA graph memory: PIECEWISE=19 (largest=128), FULL=11 (largest=64)
+"""
+
+
+def test_logparse_reads_the_real_qwen_boot_lines(tmp_path):
+    """Lines as printed by the production child (quoted by the matrix owner)."""
+    log = tmp_path / "qwen.log"
+    log.write_text(QWEN_LOG)
+    assert logparse.resolved_graph_mode(log) == "FULL_AND_PIECEWISE"
+    assert (
+        logparse.capture_sizes(log)[:4] == [1, 2, 4, 8]
+        and logparse.capture_sizes(log)[-1] == 128
+    )
+    assert (
+        logparse.block_size(log) == 528
+    )  # the hybrid line wins over the config echo's 16
+    assert (
+        logparse.graph_summary(log)
+        == "PIECEWISE=19 (largest=128), FULL=11 (largest=64)"
+    )
+
+
+def test_logparse_block_size_falls_back_without_a_hybrid_line(tmp_path):
+    log = tmp_path / "llama.log"
+    log.write_text("config: 'block_size': 16\n")
+    assert logparse.block_size(log) == 16
+
+
+def test_prod_qwen_graphsafe_set_is_the_37_matrix_keys():
+    keys = PROD_GRAPHSAFE.split(",")
+    assert len(keys) == 37 and len(set(keys)) == 34
+    assert {f"{n}:pre_attn" for n in range(1, 32)} <= set(keys)
+    assert (
+        keys[:6] == LLAMA_GRAPHSAFE.split(",") and len(LLAMA_GRAPHSAFE.split(",")) == 6
+    )
+
+
+def test_child_flag_assertion_reads_the_recorded_command_line(tmp_path):
+    import json
+
+    import pytest
+
+    def record(keys, steering):
+        argv = [
+            "py",
+            "-m",
+            "x",
+            *[a for k in keys for a in ("--capture-graphsafe-key", k)],
+        ]
+        if steering:
+            argv += ["--neuron-steering-ranking", "r.json"]
+        (tmp_path / "a.log.cmdline.json").write_text(json.dumps(argv))
+        return tmp_path / "a.log"
+
+    log = record(PROD_GRAPHSAFE.split(","), True)
+    assert child_flags(log)[1] is True
+    assert_child_flags(log, PROD_GRAPHSAFE, True)
+    with pytest.raises(
+        AssertionError
+    ):  # six keys or a missing ranking is not the prod child
+        assert_child_flags(
+            record(LLAMA_GRAPHSAFE.split(","), True), PROD_GRAPHSAFE, True
+        )
+    with pytest.raises(AssertionError):
+        assert_child_flags(
+            record(PROD_GRAPHSAFE.split(","), False), PROD_GRAPHSAFE, True
+        )
+    assert_child_flags(
+        record(LLAMA_GRAPHSAFE.split(","), False), LLAMA_GRAPHSAFE, False
+    )
+    with pytest.raises(AssertionError):
+        assert_child_flags(
+            record(LLAMA_GRAPHSAFE.split(","), True), LLAMA_GRAPHSAFE, False
+        )
+
+
+def test_engine_build_is_read_from_the_boot_line(tmp_path):
+    import pytest
+
+    log = tmp_path / "e.log"
+    log.write_text(
+        "(EngineCore pid=1) INFO core.py:158] Initializing a V1 LLM engine (v0.1.dev26890+g0c0162f95) with config\n"
+    )
+    assert logparse.engine_commit(log) == "0c0162f95"
+    logparse.assert_build(log, "0c0162f9546ec5b8834570153ba274d9ca1cc9d4")
+    with pytest.raises(AssertionError):  # the fork arm must not boot the candidate tree
+        logparse.assert_build(log, "4760baf306cf")
+
+
+def test_servers_are_launched_without_the_working_directory_on_the_path():
+    from tests.a2_parity import server
+
+    src = Path(server.__file__).read_text()
+    assert '"-P",' in src and src.index('"-P",') < src.index('"-m",')
+    assert '"PYTHONSAFEPATH": "1"' in src, "subprocesses of the server need it too"
+    assert "os.path.dirname(python)" in src, "the arm's bin dir must lead PATH (ninja)"
