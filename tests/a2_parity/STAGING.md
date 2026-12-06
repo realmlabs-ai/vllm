@@ -81,15 +81,24 @@ Editable installs from source need `setuptools_rust` only with `--no-build-isola
 Rebuild R-fork exactly as the matrix page §1 recipe (private checkout, `git checkout 61bb0362`, submodule at `4760baf306cf`, `child-constraints.txt`
 from that commit). Accept it when its freeze diffs to zero against `deploy/vllm/child-constraints.txt` and the same `.so` set imports from a neutral
 cwd. If the wheel route fails, stop and tell `piotrm-mls` (a source build is a scope change). Both MLS arms use commit `61bb0362`; each arm's
-child comes from `VLLM_CHILD_PYTHON`. Child settings as production (matrix C2, C13): `VLLM_CHILD_GRAPHSAFE_KEYS=17:pre_attn,20:pre_attn,21:pre_attn`,
-`VLLM_CHILD_FINAL_BLOCK_CAPTURE` on, `VLLM_CHILD_PII_CAPTURE=1`, `VLLM_CHILD_MAX_MODEL_LENS=262144`, `VLLM_CHILD_ACTIVATION_CACHE_GB=2`,
-`VLLM_CHILD_ENABLE_PREFIX_CACHING` on, `LLM_SERVICE_LOAD_LENSES=true`. Ports are chosen at launch and recorded.
+child comes from `VLLM_CHILD_PYTHON`. Production child and service settings (read from the running GH200 prod process by `piotrm-mls`; same on both arms):
+
+| group | settings |
+| --- | --- |
+| limits | `VLLM_CHILD_MAX_MODEL_LEN=16384`, `VLLM_CHILD_MAX_MODEL_LENS=262144,131072` (Qwen, Llama), `VLLM_CHILD_MAX_NUM_SEQS=64`, `VLLM_CHILD_EXIT_ON_DEATH=1`, `VLLM_CHILD_GPUS=0,0` (one child per model on GPU 0) |
+| capture | `VLLM_CHILD_GRAPHSAFE_KEYS=17:pre_attn,20:pre_attn,21:pre_attn`, `VLLM_CHILD_FINAL_BLOCK_CAPTURE` on, `VLLM_CHILD_PII_CAPTURE=1`, `VLLM_CHILD_ACTIVATION_CACHE_GB=2`, `VLLM_CHILD_ENABLE_PREFIX_CACHING` on |
+| memory | prod `VLLM_CHILD_GPU_MEM_UTILS=0.33,0.36` on a 94.5 GiB GPU: on an 80 GiB A100 keep the same absolute GiB per child, record the values used, same on both arms |
+| allocator | `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` in the parent. If an A100 reports a false OOM with it, drop it on **both** arms and record that |
+| signals and heads | `LLM_SERVICE_SIGNAL_WHITELIST=qwen3_5_9b_base_l16_64k_topk50,qwen3_5_9b_l19_65k_jumprelu,l20_res_8x`; `LLM_SERVICE_PROBES_REVISION=446de7460f15ead5052aa0872d1d3b451656709f` and `LLM_SERVICE_PROBES_MANIFEST` (copy from mls_research at `61bb0362`; report if missing); `LLM_SERVICE_PII_REPO=realmlabs-ai/MLS_PII`, `LLM_SERVICE_PII_SCOPE=turn_aggregation`; `LLM_SERVICE_PROMPT_SIGNALS=none`; `LLM_SERVICE_LENS_HEAD_DTYPE=bfloat16`; `LLM_SERVICE_LOAD_LENSES=true`; `LLM_SERVICE_SAE_TOPICS_REVISION=qwen3_5_9b_l19_65k_jumprelu=996c9059decb232620338be03e3b524799798eff` |
+| isolation | `REALM_ML_DICT_SYNC=0`, `HF_HUB_OFFLINE=1` on both arms |
+| per arm, distinct | `LLM_SERVICE_SAE_STREAM_ADDR`, `LLM_SERVICE_LENS_STREAM_ADDR`, `VLLM_CHILD_CAPTURE_ROOT`, and the ports (chosen at launch, recorded) when the arms run side by side |
+| steering rows | `LLM_SERVICE_NEURON_STEERING_RANKING` and `_GATE` pointing at the staged `steer_v2.json` / `gate_v2.json` (hashes in section 0) |
 
 ## 6. Run order (matrix §6) and the stop rule
 
-1. Fingerprint both environments (`env.fingerprint`, freeze hashes, `.so` hashes). 2. C20, then C1-C4. 3. C5-C8, then C9-C13. 4. C14-C17, then C18
+1. Fingerprint both environments (`env.fingerprint`, freeze hashes, `.so` hashes). 2. C20, then C1-C4 (C3 sweeps concurrency 1, 2, 3, 5, 8, 17, 33, 64 with `max_num_seqs` 64). 3. C5-C8, then C9-C13. 4. C14-C17, then C18
 (`pristine_regression.py` with a pristine `77b6d4ea` checkout and its own venv). 5. Steering S1-S7: S1-S6 with `run_a2.sh -k steering or gate`, in both
-`--a2-batch-invariant` and default mode, piecewise and FULL; S7 `dev_check.py` against a live MLS. 6. Fingerprint both environments again and compare.
+`--a2-batch-invariant` and default mode, piecewise and FULL; S7 `dev_check.py` against a live MLS (`run_a2.sh` fails if S7 did not run). 6. Fingerprint both environments again and compare.
 
 An `a2_stop` row failing (C3, C7, C12, C17) ends the run and goes to the owner. Any other bound exceeded: finish the stage, then send the numbers to the
 owner; nothing is auto-accepted. A base divergence in S2 stops the steered rows and goes to `piotrm-mls-steering` with the first divergence index.

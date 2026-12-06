@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# ruff: noqa: E501
 """CPU checks that the A2 suite is internally consistent (no GPU, no weights)."""
 
 from __future__ import annotations
@@ -9,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from tests.a2_parity import distance, env, matrix
+from tests.a2_parity import distance, env, logparse, matrix
 
 HERE = Path(__file__).parent
 
@@ -56,3 +57,35 @@ def test_distance_measures():
         np.uint16
     )  # truncated bf16 as the reader returns it
     assert np.allclose(distance.to_float32(bf, "bfloat16"), x, rtol=1e-2)
+
+
+QWEN_LOG = """\
+(EngineCore) config: cudagraph_mode': <CUDAGraphMode.FULL_AND_PIECEWISE: (2, 1)>, 'block_size': 16
+(EngineCore) config: cudagraph_capture_sizes': [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128]
+[interface.py:672] Setting attention block size to 528 tokens to ensure that attention page size is >= mamba page size.
+Profiling CUDA graph memory: PIECEWISE=19 (largest=128), FULL=11 (largest=64)
+"""
+
+
+def test_logparse_reads_the_real_qwen_boot_lines(tmp_path):
+    """Lines as printed by the production child (quoted by the matrix owner)."""
+    log = tmp_path / "qwen.log"
+    log.write_text(QWEN_LOG)
+    assert logparse.resolved_graph_mode(log) == "FULL_AND_PIECEWISE"
+    assert (
+        logparse.capture_sizes(log)[:4] == [1, 2, 4, 8]
+        and logparse.capture_sizes(log)[-1] == 128
+    )
+    assert (
+        logparse.block_size(log) == 528
+    )  # the hybrid line wins over the config echo's 16
+    assert (
+        logparse.graph_summary(log)
+        == "PIECEWISE=19 (largest=128), FULL=11 (largest=64)"
+    )
+
+
+def test_logparse_block_size_falls_back_without_a_hybrid_line(tmp_path):
+    log = tmp_path / "llama.log"
+    log.write_text("config: 'block_size': 16\n")
+    assert logparse.block_size(log) == 16

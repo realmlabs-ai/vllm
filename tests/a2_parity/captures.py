@@ -24,6 +24,7 @@ class Rows:
     arrays: dict[tuple[int, str], np.ndarray]  # float32, (rows, hidden)
     sha256: dict[tuple[int, str], str]
     dtype: dict[tuple[int, str], str]
+    completion_tokens: int = 0
 
 
 def capture(
@@ -35,6 +36,7 @@ def capture(
     positions="all_prompt",
     salt: str | None = None,
     max_tokens: int = 1,
+    extra: dict | None = None,
 ) -> Rows:
     hooks = hooks or HOOKS
     body = {
@@ -55,11 +57,14 @@ def capture(
     }
     if salt:
         body["cache_salt"] = salt
+    body.update(extra or {})
     status, out = http_json(base + "/v1/chat/completions", body)
     assert status == 200, f"{status}: {out}"
     res = out["capture_results"]["filesystem"]
     assert res["status"] == "ok", res
-    return load(root, tag, hooks)
+    rows = load(root, tag, hooks)
+    rows.completion_tokens = int(out["usage"]["completion_tokens"])
+    return rows
 
 
 def load(root: Path, tag: str, hooks: dict) -> Rows:

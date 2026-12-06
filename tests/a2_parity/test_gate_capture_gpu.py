@@ -17,6 +17,7 @@ replaced by an unsteered copy, so only the steering spec differs.
 from __future__ import annotations
 
 import tempfile
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -64,6 +65,9 @@ def _capture(base, root, tag, hooks, position) -> dict[tuple[int, str], np.ndarr
             }
         },
         "capture_wait": True,
+        # a fresh salt per capture: the full prefill is recomputed inside its batch, never served from
+        # blocks an earlier capture of the same prompt left behind
+        "cache_salt": f"a2-gate-{tag}-{uuid.uuid4().hex}",
     }
     status, out = http_json(base + "/v1/chat/completions", body)
     assert status == 200, f"{status}: {out}"
@@ -111,6 +115,7 @@ def _batched(base, root, tag, steer: bool) -> np.ndarray:
                 client.PROMPTS[i],
                 SPECS[i % 3] if steer else None,
                 64,
+                None if steer else f"a2-gate-ctrl-{tag}-{uuid.uuid4().hex}",
             )
             for i in range(6)
         ]

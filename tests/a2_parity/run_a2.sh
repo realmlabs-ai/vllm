@@ -20,7 +20,17 @@ fi
 "$CAND/bin/python" -P -c "import vllm; print('vllm resolves to', vllm.__file__)"
 # C20: native libraries, from a neutral cwd
 (cd /tmp && "$CAND/bin/python" -P -s "$OLDPWD/tests/a2_parity/native_libs.py" "$ART/c20_cand.json")
-exec "$CAND/bin/python" -m pytest -p no:cacheprovider -o addopts="" tests/a2_parity -v \
+rc=0
+"$CAND/bin/python" -m pytest -p no:cacheprovider -o addopts="" tests/a2_parity -v \
   --a2-artifact-dir "$ART" --a2-model-snapshot "$QWEN" --a2-llama-snapshot "$LLAMA" \
   --a2-ranking "$RANK" --a2-probes-dir "$PROBES" \
-  --a2-candidate-python "$CAND/bin/python" --a2-reference-python "$FORK/bin/python" "$@"
+  --a2-candidate-python "$CAND/bin/python" --a2-reference-python "$FORK/bin/python" "$@" || rc=$?
+# A skipped S7 (dev_check needs --a2-mls-url/--a2-child-url) is not a pass: report it and fail the run.
+"$CAND/bin/python" -P - "$ART/a2_run.json" <<'PY' || rc=3
+import json, sys
+rows = json.load(open(sys.argv[1]))["cases"]
+if "S7" not in rows:
+    print("S7 (dev_check against a live MLS) was not run: steering sign-off is incomplete", file=sys.stderr)
+    sys.exit(1)
+PY
+exit $rc

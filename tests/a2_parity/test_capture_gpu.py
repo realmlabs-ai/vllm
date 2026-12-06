@@ -226,9 +226,16 @@ def test_c2_graph_vs_eager(
         resolved[arm] = {
             "mode": logparse.resolved_graph_mode(log),
             "sizes": logparse.capture_sizes(log),
+            "graph_summary": logparse.graph_summary(log),
         }
     recorder.add("C2", rel_fro=res, resolved=resolved)
-    assert resolved["cand"] == resolved["fork"], (
+    summaries = [resolved[a]["graph_summary"] for a in ("cand", "fork")]
+    if all(
+        summaries
+    ):  # FULL sizes appear only here; record an absence, do not fail on it
+        assert summaries[0] == summaries[1], f"CUDA graph summary differs: {summaries}"
+    same = {k: [resolved[a][k] for a in ("cand", "fork")] for k in ("mode", "sizes")}
+    assert all(v[0] == v[1] for v in same.values()), (
         f"graph mode or capture sizes differ between arms: {resolved}"
     )
     assert resolved["cand"]["mode"] == "FULL_AND_PIECEWISE", resolved
@@ -237,17 +244,40 @@ def test_c2_graph_vs_eager(
     )
 
 
+CONCURRENCY = (
+    1,
+    2,
+    3,
+    5,
+    8,
+    17,
+    33,
+    64,
+)  # odd sizes pad up to the next graph capture size
+GENERATED = 16
+
+
 @pytest.mark.a2_stop
 def test_c3_no_stale_or_empty_rows(
-    server_env, candidate_python, qwen_snapshot, root, art_dir, probes_dir, graphsafe_flags, recorder
-):  # fmt: skip
-    """F5 at concurrency 1,2,3,5,8 under graphs: exact bounds.
+    server_env,
+    candidate_python,
+    qwen_snapshot,
+    root,
+    art_dir,
+    probes_dir,
+    graphsafe_flags,
+    recorder,
+):
+    """F5-style requests at concurrency 1..64 under graphs, each generating 16 tokens with generated
+    positions captured, so padded decode graphs run too. Exact bounds.
 
-    A row repeating at the same position in another request is legitimate only when both
-    requests share every token up to and including that position.
+    A row repeating at the same prompt position in another request is legitimate only when both
+    requests share every token up to and including that position. Row counts must follow one
+    convention across all requests: prompt + generated, or prompt + generated - 1 (the last sampled
+    token is never forwarded); any other count, or a mix, is a violation.
     """
     hooks = {"pre_attn": [17], "post_block": [16]}
-    msgs = fixtures.f5_variants(probes_dir, 8)
+    msgs = fixtures.f5_variants(probes_dir, max(CONCURRENCY))
     seen: dict[tuple, list[tuple[int, int]]] = {}
     viol = {
         "zero_rows": 0,
@@ -255,15 +285,15 @@ def test_c3_no_stale_or_empty_rows(
         "same_row_other_position": 0,
         "same_position_other_prefix": 0,
     }
-    run = 0
+    conventions = set()
     with serve(
         candidate_python,
-        _args(qwen_snapshot, root, "graph", seqs=8, extra=graphsafe_flags),
+        _args(qwen_snapshot, root, "graph", seqs=64, extra=graphsafe_flags),
         art_dir / "c3.log",
         server_env,
     ) as base:
         toks = [token_ids(base, m) for m in msgs]
-        for conc in (1, 2, 3, 5, 8):
+        for conc in CONCURRENCY:
             with ThreadPoolExecutor(conc) as ex:
                 got = list(
                     ex.map(
@@ -273,25 +303,37 @@ def test_c3_no_stale_or_empty_rows(
                             f"c3-{conc}-{i}",
                             msgs[i],
                             hooks,
+                            positions="all",
                             salt=f"c3-{conc}-{i}",
+                            max_tokens=GENERATED,
+                            extra={"min_tokens": GENERATED},
                         ),
-                        range(8),
+                        range(conc),
                     )
                 )
             for i, rows in enumerate(got):
                 for k, a in rows.arrays.items():
                     viol["zero_rows"] += cap.zero_rows(a)
-                    viol["row_count"] += int(a.shape[0] != len(toks[i]))
+                    delta = a.shape[0] - len(toks[i]) - rows.completion_tokens
+                    conventions.add(delta)
+                    if rows.completion_tokens != GENERATED or delta not in (0, -1):
+                        viol["row_count"] += 1
                     for pos, row in enumerate(a):
                         seen.setdefault((k, row.tobytes()), []).append((i, pos))
-            run += 1
+    if len(conventions) > 1:
+        viol["row_count"] += 1
     for occ in seen.values():
         if len({pos for _, pos in occ}) > 1:
             viol["same_row_other_position"] += 1
         for (i, pa), (j, pb) in zip(occ, occ[1:]):
-            if pa == pb and i != j and toks[i][: pa + 1] != toks[j][: pb + 1]:
+            if (
+                pa == pb
+                and i != j
+                and pa < min(len(toks[i]), len(toks[j]))
+                and toks[i][: pa + 1] != toks[j][: pb + 1]
+            ):
                 viol["same_position_other_prefix"] += 1
-    recorder.add("C3", **viol)
+    recorder.add("C3", **viol, row_count_conventions=sorted(conventions))
     assert not any(viol.values()), viol
 
 

@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import json
 import urllib.request
+import uuid
 
 import pytest
 
-from tests.a2_parity import client
+from tests.a2_parity import client, logparse
 from tests.a2_parity.server import serve
 
 pytestmark = pytest.mark.a2_gpu
@@ -29,6 +30,9 @@ GRAPH_MODES = {
     "piecewise": {"cudagraph_mode": "PIECEWISE"},
     "full": {"cudagraph_mode": "FULL"},
 }
+# S4/S5: PIECEWISE, and the deployed default (no compilation flag: FULL_AND_PIECEWISE), where a decode step
+# is one captured graph including padded slots.
+BATCH_MODES = ("piecewise", "default")
 
 
 def _args(
@@ -46,8 +50,11 @@ def _args(
         "--enable-prefix-caching",
         "--neuron-steering-ranking",
         ranking,
-        "--compilation-config",
-        json.dumps(GRAPH_MODES[mode]),
+        *(
+            ["--compilation-config", json.dumps(GRAPH_MODES[mode])]
+            if mode in GRAPH_MODES
+            else []
+        ),
         *(extra or []),
     ]
 
@@ -136,17 +143,45 @@ def test_steered_parity(graph_mode, candidate_outputs, reference_outputs, record
     recorder.add("S3", **{graph_mode: res})
 
 
-@pytest.fixture(scope="module")
+def _resolved(log) -> str:
+    try:
+        return logparse.resolved_graph_mode(log)
+    except (
+        AssertionError
+    ) as e:  # the pattern is not yet validated against a GPU log: record, do not fail
+        return f"unparsed: {e}"
+
+
+def _fresh() -> str:
+    return f"a2-{uuid.uuid4().hex}"
+
+
+def _with_salt(jobs: list[dict], salt: str) -> list[dict]:
+    """One fresh salt for the unsteered jobs of a run, so their prefill is recomputed beside the steered
+    ones; steered jobs keep ``neuron-steering:<spec>`` as MLS salts them."""
+    return [j if j.get("spec") else {**j, "salt": salt} for j in jobs]
+
+
+def _solo(base: str, prompts: list[str], max_tokens: int = 48) -> dict[str, list[int]]:
+    salt = _fresh()
+    return {
+        p: client.chat_tokens(base, p, salt=salt, max_tokens=max_tokens)
+        for p in prompts
+    }
+
+
+@pytest.fixture(scope="module", params=BATCH_MODES)
 def candidate_server(
-    server_env, candidate_python, qwen_snapshot, ranking_path, art_dir
+    request, server_env, candidate_python, qwen_snapshot, ranking_path, art_dir
 ):
+    log = art_dir / f"candidate_batching_{request.param}.log"
     with serve(
         candidate_python,
-        _args(qwen_snapshot, ranking_path, "piecewise"),
-        art_dir / "candidate_batching.log",
+        _args(qwen_snapshot, ranking_path, request.param),
+        log,
         server_env,
     ) as base:
-        yield base
+        yield base, request.param, log
 
 
 def _unsteered_equal(request, base, jobs, steered_idx, solo, control_jobs):
@@ -156,8 +191,10 @@ def _unsteered_equal(request, base, jobs, steered_idx, solo, control_jobs):
     same batch with each steered request replaced by an unsteered copy of its prompt
     (the control), so only the steering spec differs between the two runs.
     """
-    outs = client.chat_many(base, jobs, workers=len(jobs))
-    ctrl = client.chat_many(base, control_jobs, workers=len(control_jobs))
+    outs = client.chat_many(base, _with_salt(jobs, _fresh()), workers=len(jobs))
+    ctrl = client.chat_many(
+        base, _with_salt(control_jobs, _fresh()), workers=len(control_jobs)
+    )
     keep = [i for i in range(len(jobs)) if i not in steered_idx]
     vs_ctrl = [client.first_divergence(outs[i], ctrl[i]) for i in keep]
     vs_solo = [client.first_divergence(outs[i], solo[jobs[i]["prompt"]]) for i in keep]
@@ -166,8 +203,9 @@ def _unsteered_equal(request, base, jobs, steered_idx, solo, control_jobs):
 
 def test_mixed_batch(request, candidate_server, recorder):
     """1 steered + >=8 unsteered; unsteered outputs unaffected by the steered neighbour."""
+    candidate_server, batch_mode, log = candidate_server
     prompts = list(client.PROMPTS)
-    solo = {p: client.chat_tokens(candidate_server, p) for p in prompts}
+    solo = _solo(candidate_server, prompts)
     jobs = [{"prompt": prompts[0], "spec": SPECS["reflect"]}]
     jobs += [{"prompt": p} for p in prompts] + [{"prompt": prompts[0]}] * 3
     control = [{"prompt": jobs[0]["prompt"]}] + jobs[1:]
@@ -177,6 +215,7 @@ def test_mixed_batch(request, candidate_server, recorder):
     bi = bool(request.config.getoption("--a2-batch-invariant"))
     recorder.add(
         "S4",
+        **{batch_mode: {"resolved_graph_mode": _resolved(log)}},
         batch_invariant=bi,
         batch_size=len(jobs),
         vs_control=vs_ctrl,
@@ -192,8 +231,10 @@ def test_mixed_batch(request, candidate_server, recorder):
         )
 
 
+@pytest.mark.parametrize("batch_mode", BATCH_MODES)
 def test_preempt_resume(
     request,
+    batch_mode,
     server_env,
     candidate_python,
     qwen_snapshot,
@@ -210,15 +251,14 @@ def test_preempt_resume(
     args = _args(
         qwen_snapshot,
         ranking_path,
-        "piecewise",
+        batch_mode,
         ["--num-gpu-blocks-override", "160", "--max-num-seqs", "16"],
     )
+    log = art_dir / f"candidate_preempt_{batch_mode}.log"
     spec = SPECS["amplify"]
     prompts = list(client.PROMPTS)
-    with serve(
-        candidate_python, args, art_dir / "candidate_preempt.log", server_env
-    ) as base:
-        solo = {p: client.chat_tokens(base, p, max_tokens=256) for p in prompts}
+    with serve(candidate_python, args, log, server_env) as base:
+        solo = _solo(base, prompts, max_tokens=256)
         jobs = [{"prompt": p, "max_tokens": 256} for p in prompts] * 3
         jobs += [{"prompt": p, "spec": spec, "max_tokens": 256} for p in prompts] * 3
         steered = set(range(len(prompts) * 3, len(jobs)))
@@ -233,7 +273,12 @@ def test_preempt_resume(
     )
     bi = bool(request.config.getoption("--a2-batch-invariant"))
     recorder.add(
-        "S5", batch_invariant=bi, preemptions=pre, vs_control=vs_ctrl, vs_solo=vs_solo
+        "S5",
+        **{batch_mode: {"resolved_graph_mode": _resolved(log)}},
+        batch_invariant=bi,
+        preemptions=pre,
+        vs_control=vs_ctrl,
+        vs_solo=vs_solo,
     )
     assert pre > 0, (
         "no preemption occurred: raise load or lower --num-gpu-blocks-override"

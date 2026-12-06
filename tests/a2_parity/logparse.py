@@ -34,8 +34,23 @@ def capture_sizes(log: Path) -> list[int]:
 
 
 def block_size(log: Path) -> int:
-    """Largest block_size the engine reports (hybrid models align to a larger block)."""
-    m = re.findall(r"block_size['\"=:\s]+(\d+)", _read(log))
+    """Prefix-cache granularity in tokens.
+
+    Hybrid models (Qwen3.5) align the attention block to the mamba page: the engine
+    logs ``Setting attention block size to N tokens ...``; that line wins. Without it
+    (Llama) the largest ``block_size`` of the config echo is used.
+    """
+    text = _read(log)
+    hybrid = re.findall(r"Setting attention block size to (\d+) tokens", text)
+    if hybrid:
+        return int(hybrid[-1])
+    m = re.findall(r"block_size['\"=:\s]+(\d+)", text)
     if not m:
-        raise AssertionError(f"no block_size in {log}")
+        raise AssertionError(f"no block size in {log}")
     return max(int(x) for x in m)
+
+
+def graph_summary(log: Path) -> str | None:
+    """The fork's ``Profiling CUDA graph memory: PIECEWISE=19 ...`` summary line."""
+    m = re.findall(r"Profiling CUDA graph memory: ([^\n]+)", _read(log))
+    return m[-1].strip() if m else None
