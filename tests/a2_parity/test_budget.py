@@ -159,7 +159,7 @@ def test_hold_records_a_command_as_a_busy_interval(monkeypatch):
         capture_output=True,
         text=True,
     )
-    # the subprocess uses the real nvidia-smi: a busy shared GPU refuses (5), an idle one runs (0)
+    # real nvidia-smi in the subprocess: a busy shared GPU refuses (5), an idle one runs (0)
     assert out.returncode in (0, 5), out.stderr
     if out.returncode == 0:
         assert any(
