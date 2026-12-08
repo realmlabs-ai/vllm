@@ -160,4 +160,6 @@ def test_servers_are_launched_without_the_working_directory_on_the_path():
     src = Path(server.__file__).read_text()
     assert '"-P",' in src and src.index('"-P",') < src.index('"-m",')
     assert '"PYTHONSAFEPATH": "1"' in src, "subprocesses of the server need it too"
-    assert "os.path.dirname(python)" in src, "the arm's bin dir must lead PATH (ninja)"
+    assert '"VLLM_USE_FLASHINFER_SAMPLER": SAMPLER_FLASHINFER' in src
+    assert 'SAMPLER_FLASHINFER = "0"' in src, "both arms use the same sampler"
+    assert "os.path.dirname(python)" not in src, "no arm gets ninja on PATH"

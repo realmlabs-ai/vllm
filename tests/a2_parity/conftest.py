@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.a2_parity import budget, env, matrix
+from tests.a2_parity import budget, env, matrix, server
 
 # Production Qwen child (GH200 prod command line, matrix owner 2026-12-06): 17/20/21 pre_attn, the final-block PII
 # taps at layer 31, and pre_attn at every layer 1-31 for lens_streaming: 37 keys (three repeat). Llama gets the six.
@@ -177,6 +177,11 @@ def recorder(request, art_dir):
         "budget_ledger": str(budget.ledger_path()),
         "fingerprint": env.fingerprint(extra_files=extra),
         "cases": rec.rows,
+        "sampler_mode": {
+            "VLLM_USE_FLASHINFER_SAMPLER": server.SAMPLER_FLASHINFER,
+            "ninja_on_arm_path": False,
+            "meaning": "FlashInfer top-p/top-k sampling disabled for both arms",
+        },
         "batch_invariant": bool(request.config.getoption("--a2-batch-invariant")),
     }
     for opt, key in (

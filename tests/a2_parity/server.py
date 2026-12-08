@@ -19,6 +19,8 @@ from pathlib import Path
 
 from tests.a2_parity import budget
 
+SAMPLER_FLASHINFER = "0"  # recorded in the run receipt as sampler_mode
+
 
 def free_port() -> int:
     with socket.socket() as s:
@@ -66,8 +68,9 @@ def serve(
         **os.environ,
         "HF_HUB_OFFLINE": "1",
         "PYTHONSAFEPATH": "1",
-        # as an activated venv: the arm's own tools (ninja for FlashInfer JIT) lead
-        "PATH": f"{os.path.dirname(python)}{os.pathsep}{os.environ.get('PATH', '')}",
+        # same sampler for both arms (ruling 2026-12-08): FlashInfer sampling off and
+        # no ninja on any arm's PATH, so neither arm JIT-builds with the host nvcc
+        "VLLM_USE_FLASHINFER_SAMPLER": SAMPLER_FLASHINFER,
         **(env or {}),
     }
     argv = [
