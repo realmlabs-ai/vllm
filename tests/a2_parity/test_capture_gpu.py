@@ -182,7 +182,8 @@ def test_c1_distance_to_hf_no_worse_than_fork(
             add_generation_prompt=True,
             enable_thinking=False,
             return_tensors="pt",
-        ).to("cuda")
+            return_dict=True,  # transformers 5 would otherwise return a BatchEncoding
+        )["input_ids"].to("cuda")
         with torch.no_grad():
             hs = [
                 h[0].float().cpu().numpy()
