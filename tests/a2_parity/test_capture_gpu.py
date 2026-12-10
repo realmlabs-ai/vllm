@@ -178,7 +178,7 @@ def test_c1_distance_to_hf_no_worse_than_fork(
     res, bad = {}, []
     for name in ("short", "long"):
         ids = tok.apply_chat_template(
-            fixtures.f1(probes_dir, name),
+            fixtures.hf_template_messages(fixtures.f1(probes_dir, name)),
             add_generation_prompt=True,
             enable_thinking=False,
             return_tensors="pt",

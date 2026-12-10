@@ -163,3 +163,20 @@ def test_servers_are_launched_without_the_working_directory_on_the_path():
     assert '"VLLM_USE_FLASHINFER_SAMPLER": SAMPLER_FLASHINFER' in src
     assert 'SAMPLER_FLASHINFER = "0"' in src, "both arms use the same sampler"
     assert "os.path.dirname(python)" not in src, "no arm gets ninja on PATH"
+
+
+def test_hf_template_messages_parse_tool_call_arguments():
+    from tests.a2_parity import fixtures
+
+    msgs = [
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "1", "function": {"name": "bash", "arguments": '{"a": 1}'}}
+            ],
+        },
+        {"role": "user", "content": "x"},
+    ]
+    out = fixtures.hf_template_messages(msgs)
+    assert out[0]["tool_calls"][0]["function"]["arguments"] == {"a": 1}
+    assert msgs[0]["tool_calls"][0]["function"]["arguments"] == '{"a": 1}'  # input kept

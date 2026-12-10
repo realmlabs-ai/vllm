@@ -17,6 +17,29 @@ def f1(probes_dir: str | Path, name: str) -> list[dict]:
     return json.loads((Path(probes_dir) / f"{name}.json").read_text())["messages"]
 
 
+def hf_template_messages(messages: list[dict]) -> list[dict]:
+    """Messages as the vLLM server hands them to the chat template: tool-call arguments
+    parsed from their JSON string to a mapping (the Qwen template iterates them)."""
+    out = []
+    for m in messages:
+        m = dict(m)
+        if m.get("tool_calls"):
+            m["tool_calls"] = [
+                {
+                    **tc,
+                    "function": {
+                        **tc["function"],
+                        "arguments": json.loads(tc["function"]["arguments"])
+                        if isinstance(tc["function"]["arguments"], str)
+                        else tc["function"]["arguments"],
+                    },
+                }
+                for tc in m["tool_calls"]
+            ]
+        out.append(m)
+    return out
+
+
 def f3_pair(probes_dir: str | Path) -> tuple[list[dict], list[dict]]:
     """A = F1 long; B = A's first N-1 messages plus a different final user turn."""
     a = f1(probes_dir, "long")
