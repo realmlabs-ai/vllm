@@ -29,6 +29,7 @@ from vllm.utils.math_utils import cdiv
 from .attention import AttentionConfig, HiSparseConfig
 from .aux_output import AuxOutputConfig
 from .cache import QUANTIZED_MAMBA_SSM_DTYPES, CacheConfig
+from .capture_consumers import CaptureConsumersConfig
 from .compilation import (
     CompilationConfig,
     CompilationMode,
@@ -56,6 +57,7 @@ from .mamba import (
     prefill_backend_ssm_dtypes,
 )
 from .model import ModelConfig
+from .neuron_steering import NeuronSteeringConfig
 from .observability import ObservabilityConfig
 from .offload import OffloadConfig
 from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig
@@ -91,6 +93,7 @@ else:
     KVCacheGroup = Any
 
 logger = init_logger(__name__)
+
 
 _QWEN3_5_ARCHITECTURES = frozenset(
     {
@@ -494,6 +497,13 @@ class VllmConfig:
     """Kernel configuration."""
     lora_config: LoRAConfig | None = None
     """LoRA configuration."""
+    capture_consumers_config: CaptureConsumersConfig | None = None
+    """Capture-consumer framework configuration. ``None`` means no
+    consumers are registered. Set via ``--capture-consumers`` CLI flag
+    or programmatically via ``LLM(capture_consumers=...)``."""
+    neuron_steering_config: NeuronSteeringConfig | None = None
+    """Per-request neuron steering over a fixed ranking (``--neuron-steering-ranking``).
+    ``None`` means no neuron-steering buffers or ops anywhere in the model."""
     speculative_config: SpeculativeConfig | None = None
     """Speculative decoding configuration."""
     num_hash_lookahead_tokens: int = Field(default=0, init=False)
@@ -621,6 +631,13 @@ class VllmConfig:
             "ec_transfer": get_factors(self.ec_transfer_config),
             "aux_output": get_factors(self.aux_output_config),
         }
+        # These configs predate upstream's
+        # compile_factors() protocol and expose compute_hash() instead.
+        for _key, _cfg in (
+            ("capture_consumers", self.capture_consumers_config),
+            ("neuron_steering", self.neuron_steering_config),
+        ):
+            factors[_key] = "None" if _cfg is None else _cfg.compute_hash()
         if include_version:
             from vllm import __version__
 
