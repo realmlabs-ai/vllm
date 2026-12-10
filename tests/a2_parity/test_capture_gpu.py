@@ -166,12 +166,15 @@ def test_c1_distance_to_hf_no_worse_than_fork(
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(qwen_snapshot)
-    hf = AutoModelForCausalLM.from_pretrained(
-        qwen_snapshot,
-        torch_dtype=torch.bfloat16,
-        device_map="cuda",
-        attn_implementation="sdpa",
-    ).eval()
+    hf = (
+        AutoModelForCausalLM.from_pretrained(
+            qwen_snapshot,
+            dtype=torch.bfloat16,
+            attn_implementation="sdpa",
+        )
+        .to("cuda")
+        .eval()
+    )  # device_map would need accelerate, absent from the env
     res, bad = {}, []
     for name in ("short", "long"):
         ids = tok.apply_chat_template(
