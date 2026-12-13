@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,7 +16,11 @@ from tests.a2_parity.server import http_json
 from vllm.v1.capture.consumers.filesystem.reader import read_per_file
 
 TAPS = ("pre_attn", "post_attn", "mlp_out", "post_block")
-LAYERS = (0, 1, 16, 17, 20, 21, 31)  # Qwen3.5-9B has 32 layers
+# Qwen3.5-9B has 32 layers; layer_types is LLLF x8 (L = GDN linear, F = full attention).
+# A2_C1_LAYERS="0,1,2,3,..." widens the tapped set (default: the original seven).
+LAYERS = tuple(
+    int(x) for x in os.environ.get("A2_C1_LAYERS", "0,1,16,17,20,21,31").split(",")
+)
 HOOKS = {**{t: list(LAYERS) for t in TAPS}, "post_norm": [31]}
 
 
