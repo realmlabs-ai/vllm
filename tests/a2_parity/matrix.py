@@ -60,6 +60,12 @@ CASES: tuple[Case, ...] = (
     Case("C17", MLS, "vllm", "unsupported modes fail closed (engine side)", stop=True),
     Case("C18", MLS, "run_script", "pristine-base regression: identical failing IDs"),
     Case("C19", MLS, "run_script", "aarch64 smoke: C1, C3 at 8 on the GH200"),
+    Case(
+        "NF1",
+        MLS,
+        "vllm",
+        "batch-1 vs batched noise floor per arm at the served-head taps (follow-up, no bound)",
+    ),
     Case("C20", MLS, "run_script", "native libraries import and hashes"),
     Case("S1", STEER, "vllm", "CUDA op bit-identical to CPU op, eager and graph"),
     Case("S2", STEER, "vllm", "base greedy parity vs R-fork, piecewise and FULL"),
