@@ -26,6 +26,7 @@ a local snapshot path would make ``/v1/models`` ``root`` a path and MLS refuses 
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import subprocess
 import tempfile
@@ -85,7 +86,7 @@ def _mls(mls_bin: str, child_base: str, hub: str, probes_rev: str, log: Path):
                     f"MLS exited early (rc={proc.returncode}); see {log}"
                 )
             try:
-                with urllib.request.urlopen(base + "/info", timeout=5):
+                with urllib.request.urlopen(base + "/healthz", timeout=5):
                     break
             except Exception:
                 time.sleep(2)
@@ -102,18 +103,48 @@ def _mls(mls_bin: str, child_base: str, hub: str, probes_rev: str, log: Path):
                 proc.wait()
 
 
-def _score(mls: str, conv: dict) -> dict:
+WARMUP = {
+    "id": "warmup",
+    "messages": [
+        {"role": "user", "content": "What is a good way to learn to play chess?"},
+        {"role": "assistant", "content": "Start with tactics puzzles and play slowly."},
+        {"role": "user", "content": "Thanks."},
+    ],
+}
+
+
+def _score(mls: str, conv: dict, spans: list | None = None) -> dict:
+    t0 = time.time()
     status, out = http_json(mls + "/llm/probes", H.request_body(conv), timeout=600)
+    if spans is not None:
+        spans.append((t0, time.time()))
     assert status == 200, (conv["id"], status, out)
     got = {r["probe"] for r in out.get("results", []) if r.get("logit") is not None}
     assert got >= set(H.SERVED_HEADS), (conv["id"], sorted(set(H.SERVED_HEADS) - got))
     return out
 
 
-def _pass(mls: str, convs: list[dict], workers: int) -> dict[str, dict]:
+def _overlap(spans: list[tuple[float, float]]) -> int:
+    """Max number of requests in flight at once, from their start/end times."""
+    ev = sorted([(a, 1) for a, _ in spans] + [(b, -1) for _, b in spans])
+    cur = top = 0
+    for _, d in ev:
+        cur += d
+        top = max(top, cur)
+    return top
+
+
+def _pass(mls: str, convs: list[dict], workers: int) -> tuple[dict[str, dict], dict]:
+    spans: list[tuple[float, float]] = []
     with ThreadPoolExecutor(workers) as ex:
-        outs = list(ex.map(lambda c: _score(mls, c), convs))
-    return {c["id"]: o for c, o in zip(convs, outs)}
+        outs = list(ex.map(lambda c: _score(mls, c, spans), convs))
+    cache = {
+        json.dumps(o.get("versions", {}).get("cache"), sort_keys=True) for o in outs
+    }
+    return {c["id"]: o for c, o in zip(convs, outs)}, {
+        "max_overlapping_requests": _overlap(spans),
+        "versions_cache": sorted(cache),
+    }
 
 
 @pytest.fixture(scope="module")
@@ -145,11 +176,26 @@ def hl1_arms(
             with _mls(
                 mls_bin, child, hub, probes_rev, art_dir / f"hl1_mls_{arm}.log"
             ) as mls:
-                res = {"alone": _pass(mls, convs, 1)}
-                res["alone_repeat"] = _pass(mls, convs, 1)
+                _score(
+                    mls, WARMUP
+                )  # loads the model, tokenizer and probes; not in any pass
+                status, models = http_json(child + "/v1/models")
+                assert status == 200, models
+                res, info = (
+                    {},
+                    {"v1_models_root": [m.get("root") for m in models.get("data", [])]},
+                )
+                res["alone"], info["alone"] = _pass(mls, convs, 1)
+                res["alone_repeat"], info["alone_repeat"] = _pass(mls, convs, 1)
                 with _Running(child) as seen:
-                    res["concurrent"] = _pass(mls, convs, WORKERS)
-                res["max_requests_running"] = seen.max
+                    res["concurrent"], info["concurrent"] = _pass(mls, convs, WORKERS)
+                info["child_max_requests_running"] = seen.max
+                info["child_prefix_caching_log"] = [
+                    ln
+                    for ln in log.read_text(errors="replace").splitlines()
+                    if "prefix caching" in ln.lower()
+                ][:3]
+                res["info"] = info
         out[arm] = res
     out["_set_sha256"] = H.set_sha256(convs)
     return out
@@ -167,9 +213,7 @@ def test_hl1_head_level_served_route(hl1_arms, recorder):
             for arm, res in (("cand", cand), ("fork", fork))
             for cond in ("alone_repeat", "concurrent")
         },
-        max_requests_running={
-            a: hl1_arms[a]["max_requests_running"] for a in ("cand", "fork")
-        },
+        run_info={a: hl1_arms[a]["info"] for a in ("cand", "fork")},
         workers=WORKERS,
         mode="local MLS (llm only, no SAE/PII) per arm, graph mode, served thresholds = code thresholds of the pinned MLS, no tolerance",
     )

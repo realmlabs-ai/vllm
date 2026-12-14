@@ -322,12 +322,13 @@ def set_sha256(convs: list[dict] | None = None) -> str:
 
 
 def request_body(conv: dict) -> dict:
-    """The exact ``/llm/probes`` body: all served heads, probes only (no SAE pass), declared targets, identical for both arms."""
+    """The exact ``/llm/probes`` body: all served heads, probes only (no SAE pass), no prefix cache (fresh salt per request), declared targets, identical for both arms."""
     return {
         "messages": conv["messages"],
         "probes": list(SERVED_HEADS),
         "targets": "declared",
         "include_saes": False,
+        "force_no_cache": True,
     }
 
 

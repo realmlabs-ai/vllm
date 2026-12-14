@@ -194,6 +194,7 @@ def test_hl1_inputs_are_deterministic_and_compare_has_no_tolerance():
         convs
     )
     assert H.request_body(convs[0])["include_saes"] is False
+    assert H.request_body(convs[0])["force_no_cache"] is True
     assert all(c["messages"][-1]["role"] in ("user", "assistant") for c in convs)
     assert H.set_sha256(convs) == H.set_sha256(H.build())
 
