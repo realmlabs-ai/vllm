@@ -186,16 +186,31 @@ def test_hl1_inputs_are_deterministic_and_compare_has_no_tolerance():
     from tests.a2_parity import hl1_inputs as H
 
     convs = H.build()
-    assert convs == H.build() and len(set(c["id"] for c in convs)) == len(convs) == 48
+    assert convs == H.build() and len(set(c["id"] for c in convs)) == len(convs) == 76
+    assert all(
+        c["behaviour"] in H.SERVED_HEADS or c["behaviour"] == "neutral" for c in convs
+    )
+    assert len({tuple(m["content"] for m in c["messages"]) for c in convs}) == len(
+        convs
+    )
+    assert H.request_body(convs[0])["include_saes"] is False
     assert all(c["messages"][-1]["role"] in ("user", "assistant") for c in convs)
     assert H.set_sha256(convs) == H.set_sha256(H.build())
 
     def resp(logit, thr=0.4, dec=None):
         d = logit >= __import__("math").log(thr / (1 - thr)) if dec is None else dec
-        return {"results": [{"probe": "dispute", "logit": logit, "threshold": thr, "decision": d}]}
+        return {
+            "results": [
+                {"probe": "dispute", "logit": logit, "threshold": thr, "decision": d}
+            ]
+        }
 
     a = {"c1": resp(0.0), "c2": resp(-0.5)}
     b = {"c1": resp(0.1), "c2": resp(-0.3)}
     row = H.compare(a, b)["dispute"]
     assert row["n"] == 2 and row["n_flips"] == 1 and row["flip_ids"] == ["c2"]
+    assert H.compare(a, {"c1": resp(0.1, thr=0.5)})["dispute"][
+        "threshold_mismatch"
+    ] == ["c1"]
+    assert H.compare(a, {"c1": resp(0.1)})["dispute"]["unpaired"] == ["c2"]
     assert abs(row["max_abs_dlogit"] - 0.2) < 1e-9
