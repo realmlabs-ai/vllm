@@ -66,6 +66,12 @@ CASES: tuple[Case, ...] = (
         "vllm",
         "batch-1 vs batched noise floor per arm at the served-head taps (follow-up, no bound)",
     ),
+    Case(
+        "HL1",
+        MLS,
+        "vllm",
+        "head-level |dlogit| and decision flips of the 11 served heads via a local MLS per arm (follow-up, no bound)",
+    ),
     Case("C20", MLS, "run_script", "native libraries import and hashes"),
     Case("S1", STEER, "vllm", "CUDA op bit-identical to CPU op, eager and graph"),
     Case("S2", STEER, "vllm", "base greedy parity vs R-fork, piecewise and FULL"),

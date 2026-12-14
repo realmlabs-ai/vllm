@@ -1,0 +1,175 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# ruff: noqa: E501
+"""Head-level served-route check (HL1): logits and decisions of the 11 served MLS heads per arm.
+
+Follow-up requested by piotrm-mls (2026-12-14). For each arm (candidate, R-fork) the production-flag
+Qwen child is served, a LOCAL MLS process (llm capability only, no SAE, no PII, no live service) is
+pointed at it with ``VLLM_HS_URL`` and the pinned ``MLS_Probes`` revision, and the identical synthetic
+conversation set (``hl1_inputs``) is scored with one ``/llm/probes`` request per conversation:
+
+- ``alone``: sequential single requests; ``alone_repeat``: the same again (repeat jitter);
+- ``concurrent``: the same requests eight at a time (single requests that co-batch in the child; the
+  child's max ``vllm:num_requests_running`` is recorded so the batching is evidenced, not assumed).
+
+Compared per head: candidate vs R-fork (alone), and each arm's alone vs alone_repeat and alone vs
+concurrent. Reported: max and median |dlogit|, decision flips, smallest |margin|. No tolerance is set.
+Served thresholds are the code thresholds of the pinned MLS (``LLM_SERVICE_THRESHOLDS_FILE`` points at a
+file that does not exist, so no runtime thresholds file applies).
+
+Environment: ``A2_MLS_BIN`` (the ``ml-service`` script of the private MLS env) and ``A2_MLS_PROBES_REV``
+(full sha of the MLS_Probes revision) must be set, and the model snapshot must live in a hub cache
+(``.../hub/models--Qwen--Qwen3.5-9B/snapshots/<rev>``) so the child can serve ``Qwen/Qwen3.5-9B`` offline;
+a local snapshot path would make ``/v1/models`` ``root`` a path and MLS refuses to score.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import subprocess
+import tempfile
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+from tests.a2_parity import hl1_inputs as H
+from tests.a2_parity import logparse
+from tests.a2_parity.conftest import CANDIDATE_COMMIT, REFERENCE_COMMIT
+from tests.a2_parity.server import free_port, http_json, serve
+from tests.a2_parity.test_capture_gpu import _args
+from tests.a2_parity.test_noise_floor_gpu import _Running
+
+pytestmark = pytest.mark.a2_gpu
+
+MODEL_ID = "Qwen/Qwen3.5-9B"
+WORKERS = 8
+
+
+@contextlib.contextmanager
+def _mls(mls_bin: str, child_base: str, hub: str, probes_rev: str, log: Path):
+    port = free_port()
+    env = {
+        **os.environ,
+        "REALM_ML_CAPABILITIES": "llm",
+        "LLM_SERVICE_MODEL_SELECT": "qwen_3_5",
+        "LLM_SERVICE_HIDDENS_BACKEND": "vllm",
+        "VLLM_HS_URL": child_base,
+        "LLM_SERVICE_PROBES_REPO": "realmlabs-ai/MLS_Probes",
+        "LLM_SERVICE_PROBES_REVISION": probes_rev,
+        "LLM_SERVICE_THRESHOLDS_FILE": str(log.with_name("no-such-thresholds.json")),
+        "ML_SERVICE_HOST": "127.0.0.1",
+        "ML_SERVICE_PORT": str(port),
+        "HF_HUB_CACHE": hub,
+        "HF_HUB_OFFLINE": "1",
+        "REALM_ML_DICT_SYNC": "0",
+        "PYTHONSAFEPATH": "1",
+    }
+    with open(log, "wb") as fh:
+        proc = subprocess.Popen(
+            [mls_bin],
+            stdout=fh,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True,
+        )
+    base = f"http://127.0.0.1:{port}"
+    try:
+        deadline = time.time() + 600
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError(
+                    f"MLS exited early (rc={proc.returncode}); see {log}"
+                )
+            try:
+                with urllib.request.urlopen(base + "/info", timeout=5):
+                    break
+            except Exception:
+                time.sleep(2)
+        else:
+            raise TimeoutError(f"MLS not ready in 600s; see {log}")
+        yield base
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+def _score(mls: str, conv: dict) -> dict:
+    status, out = http_json(mls + "/llm/probes", H.request_body(conv), timeout=600)
+    assert status == 200, (conv["id"], status, out)
+    got = {r["probe"] for r in out.get("results", []) if r.get("logit") is not None}
+    assert got >= set(H.SERVED_HEADS), (conv["id"], sorted(set(H.SERVED_HEADS) - got))
+    return out
+
+
+def _pass(mls: str, convs: list[dict], workers: int) -> dict[str, dict]:
+    with ThreadPoolExecutor(workers) as ex:
+        outs = list(ex.map(lambda c: _score(mls, c), convs))
+    return {c["id"]: o for c, o in zip(convs, outs)}
+
+
+@pytest.fixture(scope="module")
+def hl1_arms(
+    server_env,
+    candidate_python,
+    reference_python,
+    qwen_snapshot,
+    graphsafe_flags,
+    art_dir,
+):
+    mls_bin = os.environ.get("A2_MLS_BIN")
+    probes_rev = os.environ.get("A2_MLS_PROBES_REV")
+    if not (mls_bin and probes_rev):
+        pytest.skip("A2_MLS_BIN / A2_MLS_PROBES_REV not set")
+    snap = Path(qwen_snapshot).resolve()
+    assert snap.parents[1].name == "models--Qwen--Qwen3.5-9B", snap
+    hub = str(snap.parents[2])
+    convs = H.build()
+    root = Path(tempfile.mkdtemp(prefix="a2-cap-hl1-", dir=art_dir))
+    out = {}
+    for arm, py in (("cand", candidate_python), ("fork", reference_python)):
+        log = art_dir / f"hl1_{arm}.log"
+        args = _args(MODEL_ID, root, "graph", extra=graphsafe_flags)
+        with serve(py, args, log, {**server_env, "HF_HUB_CACHE": hub}) as child:
+            logparse.assert_build(
+                log, CANDIDATE_COMMIT if arm == "cand" else REFERENCE_COMMIT
+            )
+            with _mls(
+                mls_bin, child, hub, probes_rev, art_dir / f"hl1_mls_{arm}.log"
+            ) as mls:
+                res = {"alone": _pass(mls, convs, 1)}
+                res["alone_repeat"] = _pass(mls, convs, 1)
+                with _Running(child) as seen:
+                    res["concurrent"] = _pass(mls, convs, WORKERS)
+                res["max_requests_running"] = seen.max
+        out[arm] = res
+    out["_set_sha256"] = H.set_sha256(convs)
+    return out
+
+
+def test_hl1_head_level_served_route(hl1_arms, recorder):
+    cand, fork = hl1_arms["cand"], hl1_arms["fork"]
+    recorder.add(
+        "HL1",
+        set_sha256=hl1_arms["_set_sha256"],
+        n_conversations=len(hl1_arms["cand"]["alone"]),
+        cand_vs_fork_alone=H.compare(cand["alone"], fork["alone"]),
+        floor={
+            f"{arm}/{cond}": H.compare(res["alone"], res[cond])
+            for arm, res in (("cand", cand), ("fork", fork))
+            for cond in ("alone_repeat", "concurrent")
+        },
+        max_requests_running={
+            a: hl1_arms[a]["max_requests_running"] for a in ("cand", "fork")
+        },
+        workers=WORKERS,
+        mode="local MLS (llm only, no SAE/PII) per arm, graph mode, served thresholds = code thresholds of the pinned MLS, no tolerance",
+    )
