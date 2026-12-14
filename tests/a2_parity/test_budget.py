@@ -137,6 +137,8 @@ def test_hold_records_a_command_as_a_busy_interval(monkeypatch):
     import subprocess
     import sys
 
+    if subprocess.run(["nvidia-smi", "-L"], capture_output=True).returncode != 0:
+        pytest.skip("this host has no working nvidia-smi; hold shells out to it")
     monkeypatch.setattr(
         budget, "gpu_state", lambda: budget.parse_gpu_state([["0", "0"]], [])
     )

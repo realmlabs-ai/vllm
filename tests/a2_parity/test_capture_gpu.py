@@ -12,6 +12,7 @@ owner classifies. The MLS-side rows (C6, C8-C11, C13-C15) live in mls_research.
 from __future__ import annotations
 
 import contextlib
+import gc
 import json
 import tempfile
 import urllib.request
@@ -176,34 +177,41 @@ def test_c1_distance_to_hf_no_worse_than_fork(
         .eval()
     )  # device_map would need accelerate, absent from the env
     res, bad = {}, []
-    for name in ("short", "long"):
-        ids = tok.apply_chat_template(
-            fixtures.hf_template_messages(fixtures.f1(probes_dir, name)),
-            add_generation_prompt=True,
-            enable_thinking=False,
-            return_tensors="pt",
-            return_dict=True,  # transformers 5 would otherwise return a BatchEncoding
-        )["input_ids"].to("cuda")
-        with torch.no_grad():
-            hs = [
-                h[0].float().cpu().numpy()
-                for h in hf(ids, output_hidden_states=True).hidden_states
-            ]
-        want = {}
-        for layer in cap.LAYERS:
-            want[(layer, "pre_attn")] = hs[layer]
-            want[(layer, "post_block")] = hs[layer + 1]
-        want[(31, "post_norm")] = hs[-1]
-        for key, ref in want.items():
-            if key == (31, "post_block"):
-                continue  # HF's last hidden state is already normed
-            d = {
-                a: rel_fro(eager_arms[a][name].arrays[key], ref)
-                for a in ("cand", "fork")
-            }
-            res[f"{name}/{key[0]}_{key[1]}"] = d
-            if (d["cand"] - d["fork"]) * 100 > HF_MARGIN_PP:
-                bad.append((name, key, d))
+    try:
+        for name in ("short", "long"):
+            ids = tok.apply_chat_template(
+                fixtures.hf_template_messages(fixtures.f1(probes_dir, name)),
+                add_generation_prompt=True,
+                enable_thinking=False,
+                return_tensors="pt",
+                return_dict=True,  # transformers 5 would otherwise return a BatchEncoding
+            )["input_ids"].to("cuda")
+            with torch.no_grad():
+                hs = [
+                    h[0].float().cpu().numpy()
+                    for h in hf(ids, output_hidden_states=True).hidden_states
+                ]
+            want = {}
+            for layer in cap.LAYERS:
+                want[(layer, "pre_attn")] = hs[layer]
+                want[(layer, "post_block")] = hs[layer + 1]
+            want[(31, "post_norm")] = hs[-1]
+            for key, ref in want.items():
+                if key == (31, "post_block"):
+                    continue  # HF's last hidden state is already normed
+                d = {
+                    a: rel_fro(eager_arms[a][name].arrays[key], ref)
+                    for a in ("cand", "fork")
+                }
+                res[f"{name}/{key[0]}_{key[1]}"] = d
+                if (d["cand"] - d["fork"]) * 100 > HF_MARGIN_PP:
+                    bad.append((name, key, d))
+    finally:
+        # a failed assertion keeps this frame alive through the traceback; the model
+        # must not stay on the GPU or the next row finds it busy (g3r1: C2 refused)
+        del hf
+        gc.collect()
+        torch.accelerator.empty_cache()
     recorder.add("C1", vs_hf=res)
     assert not bad, f"candidate further from HF than R-fork + {HF_MARGIN_PP}pp: {bad}"
 
