@@ -73,7 +73,7 @@ def graph_summary(log: Path) -> str | None:
 
 
 def schedule_segments(path) -> dict[str, list]:
-    """The schedule log split at the ``{"marker": name}`` lines the test writes: {name: [step, ...]}."""
+    """The schedule log split at the test's ``{"marker": name}`` lines: {name: [step]}."""
     out: dict[str, list] = {}
     cur = None
     for line in Path(path).read_text().splitlines():
@@ -86,7 +86,7 @@ def schedule_segments(path) -> dict[str, list]:
 
 
 def first_step_difference(a: list, b: list) -> int | None:
-    """First step whose composition differs (a length difference counts at the shorter length)."""
+    """First step whose composition differs (a length gap counts at the shorter)."""
     for i, (x, y) in enumerate(zip(a, b)):
         if x != y:
             return i
