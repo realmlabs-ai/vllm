@@ -67,6 +67,12 @@ CASES: tuple[Case, ...] = (
         "batch-1 vs batched noise floor per arm at the served-head taps (follow-up, no bound)",
     ),
     Case(
+        "CS1",
+        MLS,
+        "vllm",
+        "ml-train fork-capture consumer (VLLMCapture, read_site_check) against the rebase child: protocol asserted, numeric verdict recorded",
+    ),
+    Case(
         "HL1",
         MLS,
         "vllm",
