@@ -248,10 +248,31 @@ def is_idle(state: dict, mem_limit_mib: int) -> bool:
     )
 
 
+def without_own_process(state: dict, own_pid: str, own_mib: int) -> dict:
+    """``state`` as seen by a case that runs in this process: its own CUDA context (an op test) is not
+    another owner's work, so neither its pid nor its memory counts against the idle gate."""
+    procs = [p for p in state["compute_processes"] if p["pid"] != own_pid]
+    if len(procs) == len(state["compute_processes"]):
+        return state
+    return {
+        **state,
+        "compute_processes": procs,
+        "mem_used_mib": [max(m - own_mib, 0) for m in state["mem_used_mib"]],
+        "own_pid_excluded": own_pid,
+    }
+
+
 def gpu_idle() -> tuple[bool, dict]:
-    """Idle = no compute process and memory in use <= A2_IDLE_MEM_MIB (default 512).
-    Utilization is recorded only."""
-    state = gpu_state()
+    """Idle = no compute process other than this one and memory in use beyond this process's own
+    <= A2_IDLE_MEM_MIB (default 512). Utilization is recorded only."""
+    state, own = gpu_state(), str(os.getpid())
+    if any(p["pid"] == own for p in state["compute_processes"]):
+        mib = sum(
+            int(float(m))
+            for p, m in _smi("--query-compute-apps=pid,used_memory")
+            if p == own
+        )
+        state = without_own_process(state, own, mib)
     return is_idle(state, int(os.environ.get("A2_IDLE_MEM_MIB", "512"))), state
 
 

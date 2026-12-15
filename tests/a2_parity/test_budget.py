@@ -115,6 +115,18 @@ def test_a_gpu_process_or_held_memory_is_not_idle():
     assert not budget.is_idle(budget.parse_gpu_state([["9000", "0"]], []), 512)
 
 
+def test_this_process_own_cuda_context_does_not_make_the_gpu_busy():
+    held = budget.parse_gpu_state([["522", "0"]], [["276872", "python"]])
+    mine = budget.without_own_process(held, "276872", 522)
+    assert budget.is_idle(mine, 512) and mine["own_pid_excluded"] == "276872"
+    other = budget.without_own_process(held, "1", 522)
+    assert other is held and not budget.is_idle(other, 512)
+    both = budget.parse_gpu_state(
+        [["40522", "0"]], [["276872", "python"], ["9", "VLLM"]]
+    )
+    assert not budget.is_idle(budget.without_own_process(both, "276872", 522), 512)
+
+
 def test_a_case_without_a_server_refuses_a_busy_gpu(monkeypatch):
     busy = budget.parse_gpu_state([["40000", "0"]], [["1", "python"]])
     monkeypatch.setattr(budget, "gpu_state", lambda: busy)
