@@ -39,7 +39,7 @@ GRAPH_MODES = {
 # is one captured graph including padded slots.
 BATCH_MODES = ("piecewise", "default")
 # S5 pool sizes in blocks, largest first; the first that preempts is used
-PREEMPT_POOLS = (48, 24, 12, 8)
+PREEMPT_POOLS = (24, 16, 12, 8)
 
 
 def _args(
@@ -205,13 +205,18 @@ def _unsteered_equal(request, base, jobs, steered_idx, solo, control_jobs):
         base, _with_salt(control_jobs, _fresh()), workers=len(control_jobs)
     )
     keep = [i for i in range(len(jobs)) if i not in steered_idx]
+    # the control batch run a second time: what two identical batches differ by on this build
+    ctrl2 = client.chat_many(
+        base, _with_salt(control_jobs, _fresh()), workers=len(control_jobs)
+    )
+    ctrl_repeat = [client.first_divergence(ctrl2[i], ctrl[i]) for i in keep]
     vs_ctrl = [client.first_divergence(outs[i], ctrl[i]) for i in keep]
     vs_solo = [client.first_divergence(outs[i], solo[jobs[i]["prompt"]]) for i in keep]
     steered_vs_base = [
         client.first_divergence(outs[i], solo[jobs[i]["prompt"]])
         for i in sorted(steered_idx)
     ]
-    return vs_ctrl, vs_solo, steered_vs_base
+    return vs_ctrl, vs_solo, steered_vs_base, ctrl_repeat
 
 
 def test_mixed_batch(request, candidate_server, recorder):
@@ -222,11 +227,11 @@ def test_mixed_batch(request, candidate_server, recorder):
     jobs = [{"prompt": prompts[0], "spec": SPECS["reflect"]}]
     jobs += [{"prompt": p} for p in prompts] + [{"prompt": prompts[0]}] * 3
     control = [{"prompt": jobs[0]["prompt"]}] + jobs[1:]
-    vs_ctrl, vs_solo, _ = _unsteered_equal(
+    vs_ctrl, vs_solo, _, ctrl_repeat = _unsteered_equal(
         request, candidate_server, jobs, {0}, solo, control
     )
     zero_jobs = [{**jobs[0], "spec": ZERO_STRENGTH_SPEC}, *jobs[1:]]
-    vs_ctrl_zero, _, _ = _unsteered_equal(
+    vs_ctrl_zero, _, _, _ = _unsteered_equal(
         request, candidate_server, zero_jobs, {0}, solo, control
     )
     bi = bool(request.config.getoption("--a2-batch-invariant"))
@@ -239,6 +244,7 @@ def test_mixed_batch(request, candidate_server, recorder):
                 "resolved_graph_mode": _resolved(log),
                 "vs_control": vs_ctrl,
                 "vs_control_zero_strength": vs_ctrl_zero,
+                "control_vs_control_repeat": ctrl_repeat,
                 "vs_solo": vs_solo,
             }
         },
@@ -274,6 +280,7 @@ def test_preempt_resume(
     spec = SPECS["amplify"]
     prompts = list(client.PROMPTS)
     attempts = []
+    pre, vs_ctrl, vs_ctrl_zero, vs_solo, steered_vs_base = 0.0, [], [], [], []
     # The pool must be small enough to force preemption. How many tokens a block holds depends on the build's
     # hybrid KV layout, so try pools from large to small and keep the first that preempts; every attempt and its
     # preemption count is recorded. --max-model-len keeps one max-length request inside the pool, which upstream's
@@ -289,36 +296,49 @@ def test_preempt_resume(
                 "--max-num-seqs",
                 "16",
                 "--max-model-len",
-                "2048",
+                "1024",
             ],
         )
-        with serve(candidate_python, args, log, server_env) as base:
-            solo = _solo(base, prompts, max_tokens=256)
-            jobs = [{"prompt": p, "max_tokens": 256} for p in prompts] * 3
-            jobs += [
-                {"prompt": p, "spec": spec, "max_tokens": 256} for p in prompts
-            ] * 3
-            steered = set(range(len(prompts) * 3, len(jobs)))
-            control = [{"prompt": j["prompt"], "max_tokens": 256} for j in jobs]
-            vs_ctrl, vs_solo, steered_vs_base = _unsteered_equal(
-                request, base, jobs, steered, solo, control
-            )
-            # same batch, steered neighbours at strength 0: bookkeeping live, outputs as plain requests
-            zero_jobs = [
-                {**j, "spec": ZERO_STRENGTH_SPEC} if i in steered else j
-                for i, j in enumerate(jobs)
-            ]
-            vs_ctrl_zero, _, _ = _unsteered_equal(
-                request, base, zero_jobs, steered, solo, control
-            )
-            with urllib.request.urlopen(base + "/metrics") as r:
-                text = r.read().decode()
+        try:
+            with serve(candidate_python, args, log, server_env) as base:
+                solo = _solo(base, prompts, max_tokens=256)
+                jobs = [{"prompt": p, "max_tokens": 256} for p in prompts] * 3
+                jobs += [
+                    {"prompt": p, "spec": spec, "max_tokens": 256} for p in prompts
+                ] * 3
+                steered = set(range(len(prompts) * 3, len(jobs)))
+                control = [{"prompt": j["prompt"], "max_tokens": 256} for j in jobs]
+                vs_ctrl, vs_solo, steered_vs_base, _ = _unsteered_equal(
+                    request, base, jobs, steered, solo, control
+                )
+                # same batch, steered neighbours at strength 0: bookkeeping live, outputs as plain requests
+                zero_jobs = [
+                    {**j, "spec": ZERO_STRENGTH_SPEC} if i in steered else j
+                    for i, j in enumerate(jobs)
+                ]
+                vs_ctrl_zero, _, _, _ = _unsteered_equal(
+                    request, base, zero_jobs, steered, solo, control
+                )
+                with urllib.request.urlopen(base + "/metrics") as r:
+                    text = r.read().decode()
+        except RuntimeError as e:
+            if "server exited early" not in str(e):
+                raise
+            # a pool this small cannot hold one max-length request (upstream's startup check): not a measurement
+            attempts.append({"num_gpu_blocks": blocks, "start_failed": True})
+            continue
         pre = sum(
             float(ln.rsplit(" ", 1)[1])
             for ln in text.splitlines()
             if ln.startswith("vllm:num_preemptions_total")
         )
-        attempts.append({"num_gpu_blocks": blocks, "preemptions": pre})
+        attempts.append(
+            {
+                "num_gpu_blocks": blocks,
+                "preemptions": pre,
+                "metric_present": "vllm:num_preemptions_total" in text,
+            }
+        )
         if pre > 0:
             break
     bi = bool(request.config.getoption("--a2-batch-invariant"))
