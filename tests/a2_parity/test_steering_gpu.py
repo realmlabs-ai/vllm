@@ -264,7 +264,16 @@ def test_preempt_resume(
         qwen_snapshot,
         ranking_path,
         batch_mode,
-        ["--num-gpu-blocks-override", "160", "--max-num-seqs", "16"],
+        # the pool stays tiny (it forces the preemption); --max-model-len keeps one max-length request
+        # inside it, which upstream's KV planning now requires at startup
+        [
+            "--num-gpu-blocks-override",
+            "160",
+            "--max-num-seqs",
+            "16",
+            "--max-model-len",
+            "8192",
+        ],
     )
     log = art_dir / f"candidate_preempt_{batch_mode}.log"
     spec = SPECS["amplify"]
