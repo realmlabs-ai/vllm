@@ -207,7 +207,11 @@ def _unsteered_equal(request, base, jobs, steered_idx, solo, control_jobs):
     keep = [i for i in range(len(jobs)) if i not in steered_idx]
     vs_ctrl = [client.first_divergence(outs[i], ctrl[i]) for i in keep]
     vs_solo = [client.first_divergence(outs[i], solo[jobs[i]["prompt"]]) for i in keep]
-    return vs_ctrl, vs_solo
+    steered_vs_base = [
+        client.first_divergence(outs[i], solo[jobs[i]["prompt"]])
+        for i in sorted(steered_idx)
+    ]
+    return vs_ctrl, vs_solo, steered_vs_base
 
 
 def test_mixed_batch(request, candidate_server, recorder):
@@ -218,11 +222,11 @@ def test_mixed_batch(request, candidate_server, recorder):
     jobs = [{"prompt": prompts[0], "spec": SPECS["reflect"]}]
     jobs += [{"prompt": p} for p in prompts] + [{"prompt": prompts[0]}] * 3
     control = [{"prompt": jobs[0]["prompt"]}] + jobs[1:]
-    vs_ctrl, vs_solo = _unsteered_equal(
+    vs_ctrl, vs_solo, _ = _unsteered_equal(
         request, candidate_server, jobs, {0}, solo, control
     )
     zero_jobs = [{**jobs[0], "spec": ZERO_STRENGTH_SPEC}, *jobs[1:]]
-    vs_ctrl_zero, _ = _unsteered_equal(
+    vs_ctrl_zero, _, _ = _unsteered_equal(
         request, candidate_server, zero_jobs, {0}, solo, control
     )
     bi = bool(request.config.getoption("--a2-batch-invariant"))
@@ -296,8 +300,16 @@ def test_preempt_resume(
             ] * 3
             steered = set(range(len(prompts) * 3, len(jobs)))
             control = [{"prompt": j["prompt"], "max_tokens": 256} for j in jobs]
-            vs_ctrl, vs_solo = _unsteered_equal(
+            vs_ctrl, vs_solo, steered_vs_base = _unsteered_equal(
                 request, base, jobs, steered, solo, control
+            )
+            # same batch, steered neighbours at strength 0: bookkeeping live, outputs as plain requests
+            zero_jobs = [
+                {**j, "spec": ZERO_STRENGTH_SPEC} if i in steered else j
+                for i, j in enumerate(jobs)
+            ]
+            vs_ctrl_zero, _, _ = _unsteered_equal(
+                request, base, zero_jobs, steered, solo, control
             )
             with urllib.request.urlopen(base + "/metrics") as r:
                 text = r.read().decode()
@@ -319,11 +331,19 @@ def test_preempt_resume(
                 "preemptions": pre,
                 "pool_attempts": attempts,
                 "vs_control": vs_ctrl,
+                "vs_control_zero_strength": vs_ctrl_zero,
                 "vs_solo": vs_solo,
+                "steered_first_divergence_from_base": steered_vs_base,
             }
         },
     )
     assert pre > 0, f"no preemption at any pool size tried: {attempts}"
+    assert all(d is None for d in vs_ctrl_zero), (
+        f"unsteered rows differ from the control with strength-0 neighbours: {vs_ctrl_zero}"
+    )
+    assert all(d is not None for d in steered_vs_base), (
+        f"a steered request is back to the base text: {steered_vs_base}"
+    )
     assert all(d is None for d in vs_ctrl), (
         f"unsteered outputs differ from the control run: {vs_ctrl}"
     )
