@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -241,3 +242,21 @@ def test_gpu_tests_use_only_attributes_their_harness_modules_define():
                 if not hasattr(mod, n.attr):
                     bad.append(f"{path.name}: {n.value.id}.{n.attr}")
     assert not bad, bad
+
+
+def test_schedule_log_segments_and_first_difference(tmp_path):
+    log = tmp_path / "s.jsonl"
+    lines = [
+        {"marker": "a"},
+        {"t": 1, "step": [["x", 5], ["y", 5]]},
+        {"t": 2, "step": [["x", 1], ["y", 1]]},
+        {"marker": "b"},
+        {"t": 3, "step": [["x", 5], ["y", 5]]},
+        {"t": 4, "step": [["x", 1]]},
+    ]
+    log.write_text("".join(json.dumps(d) + "\n" for d in lines))
+    seg = logparse.schedule_segments(log)
+    assert {k: len(v) for k, v in seg.items()} == {"a": 2, "b": 2}
+    assert logparse.first_step_difference(seg["a"], seg["b"]) == 1
+    assert logparse.first_step_difference(seg["a"], seg["a"]) is None
+    assert logparse.first_step_difference(seg["a"][:1], seg["a"]) == 1

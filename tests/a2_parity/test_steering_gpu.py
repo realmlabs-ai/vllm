@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import urllib.request
 import uuid
+from pathlib import Path
 
 import pytest
 
@@ -179,33 +180,58 @@ def _solo(base: str, prompts: list[str], max_tokens: int = 48) -> dict[str, list
     }
 
 
+SCHED_LOG: Path | None = None  # set while a server that logs its schedule is up
+
+
+def _mark(name: str) -> None:
+    if SCHED_LOG is not None:
+        with open(SCHED_LOG, "a") as f:
+            f.write(json.dumps({"marker": name}) + "\n")
+
+
 @pytest.fixture(params=BATCH_MODES)
 def candidate_server(
     request, server_env, candidate_python, qwen_snapshot, ranking_path, art_dir
 ):
+    """The S4 server logs every step's composition (schedule_log.LoggingScheduler, AsyncScheduler plus a log line)."""
+    global SCHED_LOG
     log = art_dir / f"candidate_batching_{request.param}.log"
-    with serve(
-        candidate_python,
-        _args(qwen_snapshot, ranking_path, request.param),
-        log,
-        server_env,
-    ) as base:
-        yield base, request.param, log
+    SCHED_LOG = art_dir / f"schedule_{request.param}.jsonl"
+    SCHED_LOG.unlink(missing_ok=True)
+    env = {
+        **server_env,
+        "PYTHONPATH": str(Path(__file__).parent),
+        "A2_SCHEDULE_LOG": str(SCHED_LOG),
+    }
+    args = _args(
+        qwen_snapshot,
+        ranking_path,
+        request.param,
+        ["--scheduler-cls", "schedule_log.LoggingScheduler"],
+    )
+    try:
+        with serve(candidate_python, args, log, env) as base:
+            yield base, request.param, log
+    finally:
+        SCHED_LOG = None
 
 
-def _unsteered_equal(request, base, jobs, steered_idx, solo, control_jobs):
+def _unsteered_equal(request, base, jobs, steered_idx, solo, control_jobs, tag="run"):
     """Unsteered outputs of a batch with steered requests, against the owner's two gates.
 
     Batch-invariant mode: token-identical to solo runs. Default mode: identical to the
     same batch with each steered request replaced by an unsteered copy of its prompt
     (the control), so only the steering spec differs between the two runs.
     """
+    _mark(f"{tag}:arm")
     outs = client.chat_many(base, _with_salt(jobs, _fresh()), workers=len(jobs))
+    _mark(f"{tag}:ctrl")
     ctrl = client.chat_many(
         base, _with_salt(control_jobs, _fresh()), workers=len(control_jobs)
     )
     keep = [i for i in range(len(jobs)) if i not in steered_idx]
     # the control batch run a second time: what two identical batches differ by on this build
+    _mark(f"{tag}:ctrl_repeat")
     ctrl2 = client.chat_many(
         base, _with_salt(control_jobs, _fresh()), workers=len(control_jobs)
     )
@@ -228,12 +254,26 @@ def test_mixed_batch(request, candidate_server, recorder):
     jobs += [{"prompt": p} for p in prompts] + [{"prompt": prompts[0]}] * 3
     control = [{"prompt": jobs[0]["prompt"]}] + jobs[1:]
     vs_ctrl, vs_solo, _, ctrl_repeat = _unsteered_equal(
-        request, candidate_server, jobs, {0}, solo, control
+        request, candidate_server, jobs, {0}, solo, control, tag="real"
     )
     zero_jobs = [{**jobs[0], "spec": ZERO_STRENGTH_SPEC}, *jobs[1:]]
     vs_ctrl_zero, _, _, _ = _unsteered_equal(
-        request, candidate_server, zero_jobs, {0}, solo, control
+        request, candidate_server, zero_jobs, {0}, solo, control, tag="zero"
     )
+    _mark("end")
+    seg = logparse.schedule_segments(SCHED_LOG)
+    fsd = logparse.first_step_difference
+    schedule = {
+        "steps": {k: len(v) for k, v in seg.items()},
+        "first_step_difference": {
+            "real_arm_vs_ctrl": fsd(seg["real:arm"], seg["real:ctrl"]),
+            "real_ctrl_vs_repeat": fsd(seg["real:ctrl"], seg["real:ctrl_repeat"]),
+            "zero_arm_vs_ctrl": fsd(seg["zero:arm"], seg["zero:ctrl"]),
+            "zero_ctrl_vs_repeat": fsd(seg["zero:ctrl"], seg["zero:ctrl_repeat"]),
+            "real_ctrl_vs_zero_ctrl": fsd(seg["real:ctrl"], seg["zero:ctrl"]),
+        },
+        "log": str(SCHED_LOG),
+    }
     bi = bool(request.config.getoption("--a2-batch-invariant"))
     recorder.add(
         "S4",
@@ -245,6 +285,7 @@ def test_mixed_batch(request, candidate_server, recorder):
                 "vs_control": vs_ctrl,
                 "vs_control_zero_strength": vs_ctrl_zero,
                 "control_vs_control_repeat": ctrl_repeat,
+                "schedule": schedule,
                 "vs_solo": vs_solo,
             }
         },

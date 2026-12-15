@@ -9,6 +9,7 @@ wrong pattern fails loudly instead of passing on an empty comparison.
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -69,3 +70,24 @@ def graph_summary(log: Path) -> str | None:
     """The fork's ``Profiling CUDA graph memory: PIECEWISE=19 ...`` summary line."""
     m = re.findall(r"Profiling CUDA graph memory: ([^\n]+)", _read(log))
     return m[-1].strip() if m else None
+
+
+def schedule_segments(path) -> dict[str, list]:
+    """The schedule log split at the ``{"marker": name}`` lines the test writes: {name: [step, ...]}."""
+    out: dict[str, list] = {}
+    cur = None
+    for line in Path(path).read_text().splitlines():
+        d = json.loads(line)
+        if "marker" in d:
+            cur = out.setdefault(d["marker"], [])
+        elif cur is not None:
+            cur.append(d["step"])
+    return out
+
+
+def first_step_difference(a: list, b: list) -> int | None:
+    """First step whose composition differs (a length difference counts at the shorter length)."""
+    for i, (x, y) in enumerate(zip(a, b)):
+        if x != y:
+            return i
+    return None if len(a) == len(b) else min(len(a), len(b))
