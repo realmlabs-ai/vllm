@@ -215,3 +215,29 @@ def test_hl1_inputs_are_deterministic_and_compare_has_no_tolerance():
     ] == ["c1"]
     assert H.compare(a, {"c1": resp(0.1)})["dispute"]["unpaired"] == ["c2"]
     assert abs(row["max_abs_dlogit"] - 0.2) < 1e-9
+
+
+def test_gpu_tests_use_only_attributes_their_harness_modules_define():
+    """A GPU-only test calling a helper that does not exist fails only on the GPU host (NF1 did: distance.zero_rows)."""
+    import ast
+    import importlib
+
+    bad = []
+    for path in sorted(Path(__file__).parent.glob("test_*_gpu.py")):
+        tree = ast.parse(path.read_text())
+        mods = {
+            (a.asname or a.name): a.name
+            for n in ast.walk(tree)
+            if isinstance(n, ast.ImportFrom) and n.module == "tests.a2_parity"
+            for a in n.names
+        }
+        for n in ast.walk(tree):
+            if (
+                isinstance(n, ast.Attribute)
+                and isinstance(n.value, ast.Name)
+                and n.value.id in mods
+            ):
+                mod = importlib.import_module(f"tests.a2_parity.{mods[n.value.id]}")
+                if not hasattr(mod, n.attr):
+                    bad.append(f"{path.name}: {n.value.id}.{n.attr}")
+    assert not bad, bad

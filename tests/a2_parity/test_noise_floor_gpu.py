@@ -148,7 +148,7 @@ def test_nf1_batch_noise_floor_per_arm(noise_arms, recorder):
             for layer in LAYERS:
                 key = (layer, "pre_attn")
                 ref = base_rows.arrays[key]
-                assert distance.zero_rows(ref) == 0, f"{arm}/{name}/{key}: zero rows"
+                assert cap.zero_rows(ref) == 0, f"{arm}/{name}/{key}: zero rows"
                 for cond in CONDITIONS:
                     got = row[cond].arrays[key]
                     assert got.shape == ref.shape, f"{arm}/{name}/{key}/{cond}"

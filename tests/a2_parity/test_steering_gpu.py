@@ -228,12 +228,16 @@ def test_mixed_batch(request, candidate_server, recorder):
     bi = bool(request.config.getoption("--a2-batch-invariant"))
     recorder.add(
         "S4",
-        **{batch_mode: {"resolved_graph_mode": _resolved(log)}},
         batch_invariant=bi,
         batch_size=len(jobs),
-        vs_control=vs_ctrl,
-        vs_solo=vs_solo,
-        vs_control_zero_strength=vs_ctrl_zero,
+        **{
+            batch_mode: {
+                "resolved_graph_mode": _resolved(log),
+                "vs_control": vs_ctrl,
+                "vs_control_zero_strength": vs_ctrl_zero,
+                "vs_solo": vs_solo,
+            }
+        },
     )
     assert len(jobs) - 1 >= 8
     assert all(d is None for d in vs_ctrl), (
@@ -308,12 +312,16 @@ def test_preempt_resume(
     bi = bool(request.config.getoption("--a2-batch-invariant"))
     recorder.add(
         "S5",
-        **{batch_mode: {"resolved_graph_mode": _resolved(log)}},
         batch_invariant=bi,
-        preemptions=pre,
-        pool_attempts=attempts,
-        vs_control=vs_ctrl,
-        vs_solo=vs_solo,
+        **{
+            batch_mode: {
+                "resolved_graph_mode": _resolved(log),
+                "preemptions": pre,
+                "pool_attempts": attempts,
+                "vs_control": vs_ctrl,
+                "vs_solo": vs_solo,
+            }
+        },
     )
     assert pre > 0, f"no preemption at any pool size tried: {attempts}"
     assert all(d is None for d in vs_ctrl), (
