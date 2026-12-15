@@ -211,6 +211,8 @@ def test_hl1_inputs_are_deterministic_and_compare_has_no_tolerance():
     b = {"c1": resp(0.1), "c2": resp(-0.3)}
     row = H.compare(a, b)["dispute"]
     assert row["n"] == 2 and row["n_flips"] == 1 and row["flip_ids"] == ["c2"]
+    assert abs(row["mean_signed_dlogit"] + 0.15) < 1e-9
+    assert H.raw_logits(a)["c1"]["dispute"] == [0.0, 0.4, True]
     assert H.compare(a, {"c1": resp(0.1, thr=0.5)})["dispute"][
         "threshold_mismatch"
     ] == ["c1"]

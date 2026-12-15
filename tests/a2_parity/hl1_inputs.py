@@ -354,7 +354,7 @@ def compare(resp_a: dict[str, dict], resp_b: dict[str, dict]) -> dict:
     """
     rows: dict[str, dict] = {}
     for head in SERVED_HEADS:
-        d, flips, margins, unpaired, thr_bad = [], [], [], [], []
+        d, signed, flips, margins, unpaired, thr_bad = [], [], [], [], [], []
         for cid in sorted(set(resp_a) | set(resp_b)):
             ha = _by_head(resp_a[cid]).get(head) if cid in resp_a else None
             hb = _by_head(resp_b[cid]).get(head) if cid in resp_b else None
@@ -365,6 +365,7 @@ def compare(resp_a: dict[str, dict], resp_b: dict[str, dict]) -> dict:
                 thr_bad.append(cid)
                 continue
             d.append(abs(ha["logit"] - hb["logit"]))
+            signed.append(ha["logit"] - hb["logit"])
             margins.append(min(abs(_margin(ha)), abs(_margin(hb))))
             if ha.get("decision") != hb.get("decision"):
                 flips.append(cid)
@@ -373,6 +374,10 @@ def compare(resp_a: dict[str, dict], resp_b: dict[str, dict]) -> dict:
             "n": len(d),
             "max_abs_dlogit": max(d) if d else None,
             "median_abs_dlogit": statistics.median(d) if d else None,
+            "mean_signed_dlogit": statistics.fmean(signed) if signed else None,
+            "stdev_signed_dlogit": statistics.stdev(signed)
+            if len(signed) > 1
+            else None,
             "n_flips": len(flips),
             "flip_ids": flips,
             "min_abs_margin": min(margins) if margins else None,
@@ -380,3 +385,14 @@ def compare(resp_a: dict[str, dict], resp_b: dict[str, dict]) -> dict:
             "threshold_mismatch": thr_bad,
         }
     return rows
+
+
+def raw_logits(resp: dict[str, dict]) -> dict[str, dict[str, list]]:
+    """{conv_id: {head: [logit, threshold, decision]}} for persisting a pass in full."""
+    return {
+        cid: {
+            h: [r["logit"], r["threshold"], r.get("decision")]
+            for h, r in _by_head(v).items()
+        }
+        for cid, v in resp.items()
+    }

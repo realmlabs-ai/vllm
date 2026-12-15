@@ -214,6 +214,10 @@ def test_hl1_head_level_served_route(hl1_arms, recorder):
             for cond in ("alone_repeat", "concurrent")
         },
         run_info={a: hl1_arms[a]["info"] for a in ("cand", "fork")},
+        raw={
+            a: {c: H.raw_logits(r) for c, r in hl1_arms[a].items() if c != "info"}
+            for a in ("cand", "fork")
+        },
         workers=WORKERS,
         mode="local MLS (llm only, no SAE/PII) per arm, graph mode, served thresholds = code thresholds of the pinned MLS, no tolerance",
     )
