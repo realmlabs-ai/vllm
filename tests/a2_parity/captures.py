@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -30,6 +30,7 @@ class Rows:
     sha256: dict[tuple[int, str], str]
     dtype: dict[tuple[int, str], str]
     completion_tokens: int = 0
+    usage: dict = field(default_factory=dict)
 
 
 def capture(
@@ -69,6 +70,7 @@ def capture(
     assert res["status"] == "ok", res
     rows = load(root, tag, hooks)
     rows.completion_tokens = int(out["usage"]["completion_tokens"])
+    rows.usage = out["usage"]
     return rows
 
 

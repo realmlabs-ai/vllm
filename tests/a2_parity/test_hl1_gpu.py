@@ -42,12 +42,14 @@ from tests.a2_parity import logparse
 from tests.a2_parity.conftest import CANDIDATE_COMMIT, REFERENCE_COMMIT
 from tests.a2_parity.server import free_port, http_json, serve
 from tests.a2_parity.test_capture_gpu import _args
-from tests.a2_parity.test_noise_floor_gpu import _Running
 
 pytestmark = pytest.mark.a2_gpu
 
 MODEL_ID = "Qwen/Qwen3.5-9B"
-WORKERS = 8
+WORKERS = 16  # concurrent pass: every conversation sent COPIES times, WORKERS at a time
+COPIES = 3
+MIN_IN_FLIGHT = 3  # most requests the scheduler must have in one step, else the concurrent floor is invalid
+BOOTS = 2
 
 
 @contextlib.contextmanager
@@ -147,6 +149,65 @@ def _pass(mls: str, convs: list[dict], workers: int) -> tuple[dict[str, dict], d
     }
 
 
+def _mark(path: Path, name: str) -> None:
+    with open(path, "a") as f:
+        f.write(json.dumps({"marker": name}) + "\n")
+
+
+def _copies(convs: list[dict]) -> list[dict]:
+    return [dict(c, id=f"{c['id']}#{k}") for k in range(COPIES) for c in convs]
+
+
+def _boot(
+    arm,
+    py,
+    commit,
+    convs,
+    mls_bin,
+    probes_rev,
+    hub,
+    snap_args,
+    art_dir,
+    server_env,
+    boot,
+):
+    log = art_dir / f"hl1_{arm}_boot{boot}.log"
+    sched = art_dir / f"hl1_{arm}_boot{boot}.schedule.jsonl"
+    env = {
+        **server_env,
+        "HF_HUB_CACHE": hub,
+        "PYTHONPATH": str(Path(__file__).parent),
+        "A2_SCHEDULE_LOG": str(sched),
+    }
+    args = [*snap_args, "--scheduler-cls", "schedule_log.LoggingScheduler"]
+    with serve(py, args, log, env) as child:
+        logparse.assert_build(log, commit)
+        with _mls(
+            mls_bin, child, hub, probes_rev, art_dir / f"hl1_mls_{arm}_boot{boot}.log"
+        ) as mls:
+            _score(
+                mls, WARMUP
+            )  # loads the model, tokenizer and probes; not in any pass
+            status, models = http_json(child + "/v1/models")
+            assert status == 200, models
+            res = {}
+            info = {"v1_models_root": [m.get("root") for m in models.get("data", [])]}
+            for name, cs, workers in (
+                ("alone", convs, 1),
+                ("alone_repeat", convs, 1),
+                ("concurrent", _copies(convs), WORKERS),
+            ):
+                _mark(sched, name)
+                res[name], info[name] = _pass(mls, cs, workers)
+            seg = logparse.schedule_segments(sched)
+            info["max_requests_in_one_step"] = {
+                k: max((len(st) for st in v), default=0) for k, v in seg.items()
+            }
+            info["identity"] = logparse.startup_identity(log)
+            res["info"] = info
+    return res
+
+
 @pytest.fixture(scope="module")
 def hl1_arms(
     server_env,
@@ -165,59 +226,87 @@ def hl1_arms(
     hub = str(snap.parents[2])
     convs = H.build()
     root = Path(tempfile.mkdtemp(prefix="a2-cap-hl1-", dir=art_dir))
-    out = {}
-    for arm, py in (("cand", candidate_python), ("fork", reference_python)):
-        log = art_dir / f"hl1_{arm}.log"
-        args = _args(MODEL_ID, root, "graph", extra=graphsafe_flags)
-        with serve(py, args, log, {**server_env, "HF_HUB_CACHE": hub}) as child:
-            logparse.assert_build(
-                log, CANDIDATE_COMMIT if arm == "cand" else REFERENCE_COMMIT
+    snap_args = _args(MODEL_ID, root, "graph", extra=graphsafe_flags)
+    out = {"cand": {}, "fork": {}}
+    # boot-major order: boot k of both arms before boot k+1, so each arm's two boots are not adjacent
+    for boot in range(1, BOOTS + 1):
+        for arm, py, commit in (
+            ("cand", candidate_python, CANDIDATE_COMMIT),
+            ("fork", reference_python, REFERENCE_COMMIT),
+        ):
+            out[arm][f"boot{boot}"] = _boot(
+                arm,
+                py,
+                commit,
+                convs,
+                mls_bin,
+                probes_rev,
+                hub,
+                snap_args,
+                art_dir,
+                server_env,
+                boot,
             )
-            with _mls(
-                mls_bin, child, hub, probes_rev, art_dir / f"hl1_mls_{arm}.log"
-            ) as mls:
-                _score(
-                    mls, WARMUP
-                )  # loads the model, tokenizer and probes; not in any pass
-                status, models = http_json(child + "/v1/models")
-                assert status == 200, models
-                res, info = (
-                    {},
-                    {"v1_models_root": [m.get("root") for m in models.get("data", [])]},
-                )
-                res["alone"], info["alone"] = _pass(mls, convs, 1)
-                res["alone_repeat"], info["alone_repeat"] = _pass(mls, convs, 1)
-                with _Running(child) as seen:
-                    res["concurrent"], info["concurrent"] = _pass(mls, convs, WORKERS)
-                info["child_max_requests_running"] = seen.max
-                info["child_prefix_caching_log"] = [
-                    ln
-                    for ln in log.read_text(errors="replace").splitlines()
-                    if "prefix caching" in ln.lower()
-                ][:3]
-                res["info"] = info
-        out[arm] = res
     out["_set_sha256"] = H.set_sha256(convs)
+    out["_convs"] = convs
     return out
 
 
+def _vs_copies(alone: dict, conc: dict) -> dict:
+    """Each concurrent copy against the alone response of its conversation."""
+    return H.compare({k: alone[k.split("#")[0]] for k in conc}, conc)
+
+
 def test_hl1_head_level_served_route(hl1_arms, recorder):
-    cand, fork = hl1_arms["cand"], hl1_arms["fork"]
+    arms = {a: hl1_arms[a] for a in ("cand", "fork")}
+    boots = [f"boot{k}" for k in range(1, BOOTS + 1)]
+    thin = [
+        (a, b, n)
+        for a in arms
+        for b in boots
+        if (n := arms[a][b]["info"]["max_requests_in_one_step"].get("concurrent", 0))
+        < MIN_IN_FLIGHT
+    ]
     recorder.add(
         "HL1",
         set_sha256=hl1_arms["_set_sha256"],
-        n_conversations=len(hl1_arms["cand"]["alone"]),
-        cand_vs_fork_alone=H.compare(cand["alone"], fork["alone"]),
-        floor={
-            f"{arm}/{cond}": H.compare(res["alone"], res[cond])
-            for arm, res in (("cand", cand), ("fork", fork))
-            for cond in ("alone_repeat", "concurrent")
+        n_conversations=len(hl1_arms["_convs"]),
+        # variation sources kept apart: fresh boot, repeat in one boot, concurrent requests, other build
+        cross_build_alone={
+            b: H.compare(arms["cand"][b]["alone"], arms["fork"][b]["alone"])
+            for b in boots
         },
-        run_info={a: hl1_arms[a]["info"] for a in ("cand", "fork")},
+        boot_to_boot_alone={
+            a: H.compare(arms[a]["boot1"]["alone"], arms[a]["boot2"]["alone"])
+            for a in arms
+        },
+        repeat_alone={
+            a: {
+                b: H.compare(arms[a][b]["alone"], arms[a][b]["alone_repeat"])
+                for b in boots
+            }
+            for a in arms
+        },
+        concurrent_vs_alone={
+            a: {
+                b: _vs_copies(arms[a][b]["alone"], arms[a][b]["concurrent"])
+                for b in boots
+            }
+            for a in arms
+        },
+        run_info={a: {b: arms[a][b]["info"] for b in boots} for a in arms},
         raw={
-            a: {c: H.raw_logits(r) for c, r in hl1_arms[a].items() if c != "info"}
-            for a in ("cand", "fork")
+            a: {
+                b: {c: H.raw_logits(r) for c, r in arms[a][b].items() if c != "info"}
+                for b in boots
+            }
+            for a in arms
         },
         workers=WORKERS,
-        mode="local MLS (llm only, no SAE/PII) per arm, graph mode, served thresholds = code thresholds of the pinned MLS, no tolerance",
+        copies=COPIES,
+        min_in_flight=MIN_IN_FLIGHT,
+        mode="local MLS (llm only, no SAE/PII) per arm and boot, graph mode, prefix caching as in production (on), served thresholds = code thresholds of the pinned MLS, no tolerance",
+    )
+    assert not thin, (
+        f"concurrent floor invalid (max requests in one scheduler step < {MIN_IN_FLIGHT}): {thin}"
     )

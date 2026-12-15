@@ -262,3 +262,28 @@ def test_schedule_log_segments_and_first_difference(tmp_path):
     assert logparse.first_step_difference(seg["a"], seg["b"]) == 1
     assert logparse.first_step_difference(seg["a"], seg["a"]) is None
     assert logparse.first_step_difference(seg["a"][:1], seg["a"]) == 1
+
+
+def test_startup_identity_fails_a_boot_that_resolved_against_its_flag(tmp_path):
+    import pytest
+
+    from tests.a2_parity import logparse, server
+
+    log = tmp_path / "s.log"
+    log.write_text(
+        "(EngineCore pid=1) INFO 12-15 23:00:00 [core.py:164] Initializing a V1 LLM engine "
+        "(v0.1.dev1+g8dbcd4392) with config: model='m', enable_prefix_caching=True, x=1\n"
+        "(EngineCore pid=1) INFO 12-15 23:00:01 [interface.py:1215] Setting attention block size to 576 tokens\n"
+    )
+    ident = logparse.startup_identity(log)
+    assert (
+        ident["enable_prefix_caching"] is True and ident["engine_commit"] == "8dbcd4392"
+    )
+    assert ident["lines"]["Setting attention block size"]
+    server._record_identity(["--enable-prefix-caching"], log, {})
+    assert (tmp_path / "s.log.identity.json").exists()
+    with pytest.raises(AssertionError, match="resolved"):
+        server._record_identity(["--no-enable-prefix-caching"], log, {})
+    log.write_text("no engine line here\n")
+    with pytest.raises(AssertionError):
+        logparse.startup_identity(log)

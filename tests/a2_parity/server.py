@@ -124,6 +124,7 @@ def serve(
                 raise TimeoutError(
                     f"server not ready in {ready_timeout}s; see {log_path}"
                 )
+            _record_identity(args, log_path, full_env)
             yield base
         finally:
             stop_server()
@@ -151,4 +152,30 @@ def assert_child_flags(log_path: Path, keys: str, steering: bool) -> None:
     assert got == (want, steering), (
         f"{log_path.name}: child flags {got[0]} steering={got[1]}, "
         f"required {want} steering={steering}"
+    )
+
+
+def _record_identity(args: list[str], log_path: Path, env: dict[str, str]) -> None:
+    """Write ``<log>.identity.json``; fail if prefix caching resolved against the flag.
+
+    A boot in another configuration than requested is invalid, not reportable.
+    """
+    from tests.a2_parity import logparse
+
+    ident = logparse.startup_identity(log_path)
+    for flag, want in (
+        ("--enable-prefix-caching", True),
+        ("--no-enable-prefix-caching", False),
+    ):
+        if flag in args and ident["enable_prefix_caching"] != want:
+            raise AssertionError(
+                f"{log_path.name}: asked {flag}, engine resolved "
+                f"enable_prefix_caching={ident['enable_prefix_caching']}"
+            )
+    ident["argv_prefix_caching_flag"] = next(
+        (a for a in args if a.endswith("enable-prefix-caching")), None
+    )
+    ident["sampler_env"] = env.get("VLLM_USE_FLASHINFER_SAMPLER")
+    log_path.with_name(log_path.name + ".identity.json").write_text(
+        json.dumps(ident, indent=1)
     )

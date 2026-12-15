@@ -91,3 +91,37 @@ def first_step_difference(a: list, b: list) -> int | None:
         if x != y:
             return i
     return None if len(a) == len(b) else min(len(a), len(b))
+
+
+_IDENTITY_LINES = (
+    "Initializing a V1 LLM engine",
+    "Setting attention block size",
+    "kv lcm block sizes",
+    "GDN prefill",
+    "GDN_ATTN",
+    "mamba_cache_mode",
+    "Capture activation store",
+)
+
+
+def resolved_prefix_caching(log: Path) -> bool:
+    m = re.findall(r"enable_prefix_caching=(True|False)", _read(log))
+    if not m:
+        raise AssertionError(
+            f"no enable_prefix_caching in the engine config echo of {log}"
+        )
+    return m[-1] == "True"
+
+
+def startup_identity(log: Path) -> dict:
+    """What the engine resolved at startup, as verbatim log lines (not inferred)."""
+    text = _read(log)
+    keep = {
+        k: [ln.split("] ", 1)[-1][:600] for ln in text.splitlines() if k in ln][:3]
+        for k in _IDENTITY_LINES
+    }
+    return {
+        "enable_prefix_caching": resolved_prefix_caching(log),
+        "engine_commit": engine_commit(log),
+        "lines": {k: v for k, v in keep.items() if v},
+    }
