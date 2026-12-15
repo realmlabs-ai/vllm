@@ -73,7 +73,7 @@ def graph_summary(log: Path) -> str | None:
 
 
 def schedule_segments(path) -> dict[str, list]:
-    """The schedule log split at the test's ``{"marker": name}`` lines: {name: [step]}."""
+    """The schedule log split at the test's marker lines: {name: [step]}."""
     out: dict[str, list] = {}
     cur = None
     for line in Path(path).read_text().splitlines():
