@@ -27,6 +27,10 @@ SPECS = {
     "reflect": "reflect:top2:0.5:16:all",
     "amplify": "amplify:top2:0.5:16:all",
 }
+# S4 control: all the steering bookkeeping runs (k>0, the per-token vectors are written, the op executes)
+# but c = strength = 0 for amplify (reflect would give c = -(1 + strength)), so the steered neighbour
+# generates exactly what an unsteered one does and batch shapes evolve as in the control.
+ZERO_STRENGTH_SPEC = "amplify:top2:0.5:0:all"
 GRAPH_MODES = {
     "piecewise": {"cudagraph_mode": "PIECEWISE"},
     "full": {"cudagraph_mode": "FULL"},
@@ -173,7 +177,7 @@ def _solo(base: str, prompts: list[str], max_tokens: int = 48) -> dict[str, list
     }
 
 
-@pytest.fixture(scope="module", params=BATCH_MODES)
+@pytest.fixture(params=BATCH_MODES)
 def candidate_server(
     request, server_env, candidate_python, qwen_snapshot, ranking_path, art_dir
 ):
@@ -215,6 +219,10 @@ def test_mixed_batch(request, candidate_server, recorder):
     vs_ctrl, vs_solo = _unsteered_equal(
         request, candidate_server, jobs, {0}, solo, control
     )
+    zero_jobs = [{**jobs[0], "spec": ZERO_STRENGTH_SPEC}, *jobs[1:]]
+    vs_ctrl_zero, _ = _unsteered_equal(
+        request, candidate_server, zero_jobs, {0}, solo, control
+    )
     bi = bool(request.config.getoption("--a2-batch-invariant"))
     recorder.add(
         "S4",
@@ -223,6 +231,7 @@ def test_mixed_batch(request, candidate_server, recorder):
         batch_size=len(jobs),
         vs_control=vs_ctrl,
         vs_solo=vs_solo,
+        vs_control_zero_strength=vs_ctrl_zero,
     )
     assert len(jobs) - 1 >= 8
     assert all(d is None for d in vs_ctrl), (
