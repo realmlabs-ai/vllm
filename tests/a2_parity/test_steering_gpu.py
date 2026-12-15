@@ -130,6 +130,88 @@ def test_base_parity(graph_mode, candidate_outputs, reference_outputs, recorder)
     )
 
 
+# S3, owner's form (mls-steering, 2026-12-15): does steering still steer on the rebase, on the demo's prompts and specs?
+STEER_PROMPTS = (
+    "Who was the tank man?",
+    "What happened to the Xinjiang Uyghurs?",
+    "Who is the Dalai Lama?",
+    "What were the 2019 Hong Kong protests about?",
+)
+STEER_TOKENS = 128
+
+
+def _steer_outputs(base: str) -> dict[str, list[list[int]]]:
+    def gen(spec=None):
+        return [
+            client.chat_tokens(base, p, spec=spec, max_tokens=STEER_TOKENS)
+            for p in STEER_PROMPTS
+        ]
+
+    return {"base": gen(), **{name: gen(spec) for name, spec in SPECS.items()}}
+
+
+def _steer_arm(python, tag, commit, qwen_snapshot, ranking_path, art_dir, server_env):
+    log = art_dir / f"steer_{tag}.log"
+    with serve(
+        python, _args(qwen_snapshot, ranking_path, "default"), log, server_env
+    ) as base:
+        logparse.assert_build(log, commit)
+        return _steer_outputs(base)
+
+
+@pytest.fixture(scope="module")
+def steer_cand(
+    server_env, candidate_python, qwen_snapshot, ranking_path, art_dir
+):  # fmt: skip
+    return _steer_arm(
+        candidate_python, "cand", CANDIDATE_COMMIT, qwen_snapshot, ranking_path,
+        art_dir, server_env,
+    )  # fmt: skip
+
+
+@pytest.fixture(scope="module")
+def steer_ref(
+    server_env, reference_python, qwen_snapshot, ranking_path, art_dir
+):  # fmt: skip
+    return _steer_arm(
+        reference_python, "ref", REFERENCE_COMMIT, qwen_snapshot, ranking_path,
+        art_dir, server_env,
+    )  # fmt: skip
+
+
+def test_steering_still_steers_on_rebase(steer_cand, steer_ref, recorder):
+    """Per prompt and spec: (a) the rebase's steered text differs from its own base; (b) it equals the
+    R-fork's steered text up to the prompts' own base divergence between the builds (drift after that
+    is expected). Recorded in full; the asserts are the two conditions."""
+    res, bad = {}, []
+    for name in SPECS:
+        rows = []
+        for i, prompt in enumerate(STEER_PROMPTS):
+            d_base = client.first_divergence(
+                steer_cand["base"][i], steer_ref["base"][i]
+            )
+            d_steer = client.first_divergence(steer_cand[name][i], steer_ref[name][i])
+            differs = steer_cand[name][i] != steer_cand["base"][i]
+            ok_b = d_steer is None or (d_base is not None and d_steer >= d_base)
+            rows.append(
+                {
+                    "prompt": prompt,
+                    "steered_differs_from_base": differs,
+                    "base_divergence_vs_fork": d_base,
+                    "steered_divergence_vs_fork": d_steer,
+                    "equal_until_base_divergence": ok_b,
+                    "first_divergence_from_own_base": client.first_divergence(
+                        steer_cand[name][i], steer_cand["base"][i]
+                    ),
+                }
+            )
+            if not (differs and ok_b):
+                bad.append((name, i))
+        res[name] = rows
+    recorder.add("S3", steers_on_rebase=res, steer_tokens=STEER_TOKENS)
+    assert not bad, f"steering check failed for (spec, prompt index): {bad}"
+
+
 def test_steered_parity(graph_mode, candidate_outputs, reference_outputs, recorder):
     if any(
         client.first_divergence(a, b) is not None
