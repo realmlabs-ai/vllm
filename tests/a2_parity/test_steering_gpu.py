@@ -38,6 +38,8 @@ GRAPH_MODES = {
 # S4/S5: PIECEWISE, and the deployed default (no compilation flag: FULL_AND_PIECEWISE), where a decode step
 # is one captured graph including padded slots.
 BATCH_MODES = ("piecewise", "default")
+# S5 pool sizes in blocks, largest first; the first that preempts is used
+PREEMPT_POOLS = (48, 24, 12, 8)
 
 
 def _args(
@@ -260,50 +262,60 @@ def test_preempt_resume(
     The metric counts preemptions across all requests; which one was preempted is not
     exposed, so the check is that preemptions occurred and no unsteered output changed.
     """
-    args = _args(
-        qwen_snapshot,
-        ranking_path,
-        batch_mode,
-        # the pool stays tiny (it forces the preemption); --max-model-len keeps one max-length request
-        # inside it, which upstream's KV planning now requires at startup
-        [
-            "--num-gpu-blocks-override",
-            "160",
-            "--max-num-seqs",
-            "16",
-            "--max-model-len",
-            "8192",
-        ],
-    )
     log = art_dir / f"candidate_preempt_{batch_mode}.log"
     spec = SPECS["amplify"]
     prompts = list(client.PROMPTS)
-    with serve(candidate_python, args, log, server_env) as base:
-        solo = _solo(base, prompts, max_tokens=256)
-        jobs = [{"prompt": p, "max_tokens": 256} for p in prompts] * 3
-        jobs += [{"prompt": p, "spec": spec, "max_tokens": 256} for p in prompts] * 3
-        steered = set(range(len(prompts) * 3, len(jobs)))
-        control = [{"prompt": j["prompt"], "max_tokens": 256} for j in jobs]
-        vs_ctrl, vs_solo = _unsteered_equal(request, base, jobs, steered, solo, control)
-        with urllib.request.urlopen(base + "/metrics") as r:
-            text = r.read().decode()
-    pre = sum(
-        float(ln.rsplit(" ", 1)[1])
-        for ln in text.splitlines()
-        if ln.startswith("vllm:num_preemptions_total")
-    )
+    attempts = []
+    # The pool must be small enough to force preemption. How many tokens a block holds depends on the build's
+    # hybrid KV layout, so try pools from large to small and keep the first that preempts; every attempt and its
+    # preemption count is recorded. --max-model-len keeps one max-length request inside the pool, which upstream's
+    # KV planning requires at startup.
+    for blocks in PREEMPT_POOLS:
+        args = _args(
+            qwen_snapshot,
+            ranking_path,
+            batch_mode,
+            [
+                "--num-gpu-blocks-override",
+                str(blocks),
+                "--max-num-seqs",
+                "16",
+                "--max-model-len",
+                "2048",
+            ],
+        )
+        with serve(candidate_python, args, log, server_env) as base:
+            solo = _solo(base, prompts, max_tokens=256)
+            jobs = [{"prompt": p, "max_tokens": 256} for p in prompts] * 3
+            jobs += [
+                {"prompt": p, "spec": spec, "max_tokens": 256} for p in prompts
+            ] * 3
+            steered = set(range(len(prompts) * 3, len(jobs)))
+            control = [{"prompt": j["prompt"], "max_tokens": 256} for j in jobs]
+            vs_ctrl, vs_solo = _unsteered_equal(
+                request, base, jobs, steered, solo, control
+            )
+            with urllib.request.urlopen(base + "/metrics") as r:
+                text = r.read().decode()
+        pre = sum(
+            float(ln.rsplit(" ", 1)[1])
+            for ln in text.splitlines()
+            if ln.startswith("vllm:num_preemptions_total")
+        )
+        attempts.append({"num_gpu_blocks": blocks, "preemptions": pre})
+        if pre > 0:
+            break
     bi = bool(request.config.getoption("--a2-batch-invariant"))
     recorder.add(
         "S5",
         **{batch_mode: {"resolved_graph_mode": _resolved(log)}},
         batch_invariant=bi,
         preemptions=pre,
+        pool_attempts=attempts,
         vs_control=vs_ctrl,
         vs_solo=vs_solo,
     )
-    assert pre > 0, (
-        "no preemption occurred: raise load or lower --num-gpu-blocks-override"
-    )
+    assert pre > 0, f"no preemption at any pool size tried: {attempts}"
     assert all(d is None for d in vs_ctrl), (
         f"unsteered outputs differ from the control run: {vs_ctrl}"
     )
