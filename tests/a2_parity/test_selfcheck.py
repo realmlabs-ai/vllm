@@ -287,3 +287,30 @@ def test_startup_identity_fails_a_boot_that_resolved_against_its_flag(tmp_path):
     log.write_text("no engine line here\n")
     with pytest.raises(AssertionError):
         logparse.startup_identity(log)
+
+
+def test_capture_diagnosis_records_an_unfinished_file_and_its_completion(tmp_path):
+    import json
+    import threading
+    import time
+
+    from tests.a2_parity import captures as cap
+
+    d = tmp_path / "a2" / "t"
+    d.mkdir(parents=True)
+    (d / "16_post_block.bin").write_bytes(b"")
+    (d / "16_post_block.json").write_text(json.dumps({"layer": 16}))
+
+    def finish():
+        time.sleep(0.25)
+        (d / "16_post_block.bin").write_bytes(b"x" * 8)
+        (d / "16_post_block.json").write_text(
+            json.dumps({"layer": 16, "shape": [1, 4]})
+        )
+
+    threading.Thread(target=finish).start()
+    out = cap.diagnose(tmp_path, "t", {"post_block": [16]}, seconds=5, every=0.1)[
+        "16_post_block.bin"
+    ]
+    assert out[0]["size"] == 0 and out[0]["has_shape"] is False
+    assert out[-1]["size"] == 8 and out[-1]["has_shape"] is True and out[-1]["t"] < 5

@@ -509,11 +509,26 @@ def _cache_metrics(base: str) -> dict[str, float]:
     }
 
 
+def _complete(base, ids, salt=None):
+    body = {"model": client.SERVED, "prompt": ids, "max_tokens": 1, "temperature": 0}
+    if salt is not None:
+        body["cache_salt"] = salt
+    status, out = http_json(base + "/v1/completions", body)
+    assert status == 200, out
+    return _cached(out["usage"])
+
+
 def _prefix_arm(
     python, commit, tag, qwen_snapshot, root, art_dir, probes_dir, server_env, flags
 ):
-    """C5 and C7 on one production-configuration server, read through the client-visible oracle
-    ``usage.prompt_tokens_details.cached_tokens`` and a full cache-metric dump, not only the counter."""
+    """C5 and C7 on one production-configuration server through the client-visible oracle
+    ``usage.prompt_tokens_details.cached_tokens`` plus a full cache-metric dump.
+
+    Order: the oracle numbers that do not depend on capture files first (short two-block case and the
+    salts), then the long F3 pair read exactly as MLS reads captures (immediately after the response).
+    If a capture is incomplete at response time the server stays up while its files are re-stat'ed
+    (``cap.diagnose``) and the request's own cached tokens are recorded, then the arm returns without rows.
+    """
     a_msgs, b_msgs = fixtures.f3_pair(probes_dir)
     hooks = {"post_block": [16], "pre_attn": [17]}
     log = art_dir / f"prefix_{tag}.log"
@@ -525,60 +540,60 @@ def _prefix_arm(
         True,
         extra=[*flags, "--enable-prompt-tokens-details"],
     )
+    res: dict = {"capture_diagnosis": {}}
     with serve(python, args, log, server_env) as base:
         logparse.assert_build(log, commit)
-        bs = logparse.block_size(log)
-        ta, tb = token_ids(base, a_msgs), token_ids(base, b_msgs)
-        m0 = _cache_metrics(base)
-        a = cap.capture(base, root, f"pa-{tag}", a_msgs, hooks)
-        m1 = _cache_metrics(base)
-        b = cap.capture(base, root, f"pb-{tag}", b_msgs, hooks)
-        m2 = _cache_metrics(base)
-        a_again = cap.capture(base, root, f"pa2-{tag}", a_msgs, hooks)
+        bs = res["block_size"] = logparse.block_size(log)
+        res["identity"] = logparse.startup_identity(log)
+        m = {"start": _cache_metrics(base)}
         ids = list(range(2000, 2000 + 2 * bs + 64))
-
-        def send(salt):
-            body = {
-                "model": client.SERVED,
-                "prompt": ids,
-                "max_tokens": 1,
-                "temperature": 0,
-                "cache_salt": salt,
-            }
-            status, out = http_json(base + "/v1/completions", body)
-            assert status == 200, out
-            return _cached(out["usage"])
-
-        salts = {"a_first": send("a"), "a_second": send("a"), "b": send("b")}
-        m3 = _cache_metrics(base)
+        other_tail = ids[: 2 * bs] + list(range(9000, 9064))
+        res["short_shared_prefix_cached_tokens"] = {
+            "first": _complete(base, ids),
+            "same_again": _complete(base, ids),
+            "shared_two_blocks_other_tail": _complete(base, other_tail),
+        }
+        res["c7_cached_tokens"] = {
+            "a_first": _complete(base, ids, "a"),
+            "a_second": _complete(base, ids, "a"),
+            "b": _complete(base, ids, "b"),
+        }
+        m["after_short_and_salts"] = _cache_metrics(base)
+        ta, tb = token_ids(base, a_msgs), token_ids(base, b_msgs)
+        rows, usage = {}, {}
+        for key, msgs in (("A", a_msgs), ("B", b_msgs), ("A_again", a_msgs)):
+            ctag = f"p{key.lower()}-{tag}"
+            out = cap.request(base, root, ctag, msgs, hooks)
+            usage[key] = _cached(out["usage"])
+            m[f"after_{key}"] = _cache_metrics(base)
+            try:
+                rows[key] = cap.load(root, ctag, hooks)
+            except Exception as e:  # incomplete at response time: record, keep the server up, look again
+                res["capture_diagnosis"][key] = {
+                    "error": repr(e)[:300],
+                    "prompt_tokens": out["usage"].get("prompt_tokens"),
+                    "cached_tokens": usage[key],
+                    "files_over_time": cap.diagnose(root, ctag, hooks),
+                }
+        res["cached_tokens"] = usage
+        res["metrics_dump"] = m
     common = next(
         (i for i, (x, y) in enumerate(zip(ta, tb)) if x != y), min(len(ta), len(tb))
     )
-    full = common // bs * bs
-    assert full > 0, f"shared prefix ({common} tokens) is shorter than one block ({bs})"
-    return {
-        "block_size": bs,
-        "common_tokens": common,
-        "full_shared": full,
-        "cached_tokens": {
-            "A": _cached(a.usage),
-            "B": _cached(b.usage),
-            "A_again": _cached(a_again.usage),
-        },
-        "c7_cached_tokens": salts,
-        "metrics_dump": {"start": m0, "after_A": m1, "after_B": m2, "end": m3},
-        "complete": all(v.shape[0] == len(tb) for v in b.arrays.values()),
-        "bit_identical_full_blocks": all(
+    res.update(common_tokens=common, full_shared=common // bs * bs)
+    if "A" in rows and "B" in rows:
+        a, b, full = rows["A"], rows["B"], res["full_shared"]
+        res["complete"] = all(v.shape[0] == len(tb) for v in b.arrays.values())
+        res["bit_identical_full_blocks"] = all(
             np.array_equal(b.arrays[k][:full], a.arrays[k][:full]) for k in b.arrays
-        ),
-        "rel_fro_after_boundary": {
+        )
+        res["rel_fro_after_boundary"] = {
             f"{k[0]}_{k[1]}": rel_fro(
                 b.arrays[k][full:common], a.arrays[k][full:common]
             )
             for k in b.arrays
-        },
-        "identity": logparse.startup_identity(log),
-    }
+        }
+    return res
 
 
 @pytest.fixture(scope="module")
@@ -591,9 +606,14 @@ def prefix_arms(
     art_dir,
     probes_dir,
     graphsafe_flags,
+    recorder,
 ):
-    return {
-        arm: _prefix_arm(
+    out = {}
+    for arm, py, commit in (
+        ("cand", candidate_python, CANDIDATE_COMMIT),
+        ("fork", reference_python, REFERENCE_COMMIT),
+    ):
+        out[arm] = _prefix_arm(
             py,
             commit,
             arm,
@@ -604,35 +624,39 @@ def prefix_arms(
             server_env,
             graphsafe_flags,
         )
-        for arm, py, commit in (
-            ("cand", candidate_python, CANDIDATE_COMMIT),
-            ("fork", reference_python, REFERENCE_COMMIT),
+        recorder.add(
+            "C5", **{f"prefix_oracle_{arm}": out[arm]}
+        )  # one arm's failure must not discard the other's data
+    return out
+
+
+def test_c5_prefix_hit_oracle_matches_reference(prefix_arms):
+    """Cached-token oracle on both arms: the rebase must behave like the R-fork: hit or miss alike, the same
+    cached length if both hit, captures complete when MLS reads them, shared block rows bit-identical.
+    A miss on both arms is recorded as such and is not a pass of "the cache serves hits"."""
+    for arm, r in prefix_arms.items():
+        assert not r["capture_diagnosis"], (
+            f"{arm}: capture incomplete at response time: {r['capture_diagnosis']}"
         )
-    }
-
-
-def test_c5_prefix_hit_oracle_matches_reference(prefix_arms, recorder):
-    """The rebase must behave like the R-fork under the cached-token oracle: hit or miss alike, the same
-    cached length if both hit, shared block rows bit-identical and the rest within bound on each arm.
-    A miss on both arms is recorded as such (``hit_on_B`` false) and is not a pass of "the cache serves hits"."""
-    res = {
-        a: dict(r, hit_on_B=r["cached_tokens"]["B"] > 0) for a, r in prefix_arms.items()
-    }
-    recorder.add("C5", prefix_oracle=res)
-    cand, fork = res["cand"], res["fork"]
-    for arm, r in res.items():
         assert r["complete"], f"{arm}: coverage incomplete"
         assert r["bit_identical_full_blocks"], f"{arm}: shared block rows differ"
         assert all(v <= REL_FRO for v in r["rel_fro_after_boundary"].values()), (
             arm,
             r["rel_fro_after_boundary"],
         )
-    assert cand["hit_on_B"] == fork["hit_on_B"], (
-        cand["cached_tokens"],
-        fork["cached_tokens"],
+    cand, fork = prefix_arms["cand"], prefix_arms["fork"]
+    for key in ("B",):
+        assert (cand["cached_tokens"][key] > 0) == (fork["cached_tokens"][key] > 0), (
+            cand["cached_tokens"],
+            fork["cached_tokens"],
+        )
+    sc, sf = (
+        cand["short_shared_prefix_cached_tokens"],
+        fork["short_shared_prefix_cached_tokens"],
     )
-    if cand["hit_on_B"]:
-        assert cand["cached_tokens"] == fork["cached_tokens"]
+    assert (sc["same_again"] > 0) == (sf["same_again"] > 0), (sc, sf)
+    if sc["same_again"] > 0:
+        assert sc == sf, (sc, sf)
 
 
 def test_c7_salt_isolation_oracle_matches_reference(prefix_arms, recorder):

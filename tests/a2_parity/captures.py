@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -33,7 +35,7 @@ class Rows:
     usage: dict = field(default_factory=dict)
 
 
-def capture(
+def request(
     base: str,
     root: Path,
     tag: str,
@@ -43,7 +45,8 @@ def capture(
     salt: str | None = None,
     max_tokens: int = 1,
     extra: dict | None = None,
-) -> Rows:
+) -> dict:
+    """Send one captured chat request; return the response (usage, capture status)."""
     hooks = hooks or HOOKS
     body = {
         "model": client.SERVED,
@@ -68,10 +71,53 @@ def capture(
     assert status == 200, f"{status}: {out}"
     res = out["capture_results"]["filesystem"]
     assert res["status"] == "ok", res
-    rows = load(root, tag, hooks)
+    return out
+
+
+def capture(
+    base: str,
+    root: Path,
+    tag: str,
+    messages: list[dict],
+    hooks: dict | None = None,
+    **kw,
+) -> Rows:
+    """Request and read immediately, as MLS does: no waiting for the writer."""
+    out = request(base, root, tag, messages, hooks, **kw)
+    rows = load(root, tag, hooks or HOOKS)
     rows.completion_tokens = int(out["usage"]["completion_tokens"])
     rows.usage = out["usage"]
     return rows
+
+
+def diagnose(
+    root: Path, tag: str, hooks: dict, seconds: float = 120.0, every: float = 5.0
+) -> dict:
+    """File state at once and then every ``every`` s: sidecar keys, size, completion."""
+    paths = [
+        Path(root) / "a2" / tag / f"{layer}_{hook}.bin"
+        for hook, layers in hooks.items()
+        for layer in layers
+    ]
+
+    def snap(p: Path) -> dict:
+        sc = p.with_suffix(".json")
+        meta = json.loads(sc.read_text()) if sc.exists() else {}
+        return {
+            "size": p.stat().st_size if p.exists() else None,
+            "sidecar_keys": sorted(meta),
+            "has_shape": "shape" in meta,
+        }
+
+    t0 = time.time()
+    out = {p.name: [dict(t=0.0, **snap(p))] for p in paths}
+    while time.time() - t0 < seconds and not all(
+        v[-1]["has_shape"] and v[-1]["size"] for v in out.values()
+    ):
+        time.sleep(every)
+        for p in paths:
+            out[p.name].append(dict(t=round(time.time() - t0, 1), **snap(p)))
+    return out
 
 
 def load(root: Path, tag: str, hooks: dict) -> Rows:
