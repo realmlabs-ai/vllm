@@ -73,6 +73,12 @@ CASES: tuple[Case, ...] = (
         "ml-train fork-capture consumer (VLLMCapture, read_site_check) against the rebase child: protocol asserted, numeric verdict recorded",
     ),
     Case(
+        "STREAM_START",
+        MLS,
+        "vllm",
+        "the deployed child starts with the streaming consumers, 34 graph-safe keys and CUDA graphs on",
+    ),
+    Case(
         "HL1",
         MLS,
         "vllm",
