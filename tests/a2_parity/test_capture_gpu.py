@@ -527,7 +527,10 @@ def _prefix_arm(
     (``cap.diagnose``) and the request's own cached tokens are recorded, then the arm returns without rows.
     """
     a_msgs, b_msgs = fixtures.f3_pair(probes_dir)
-    hooks = {"post_block": [16], "pre_attn": [17]}
+    hooks = {"pre_attn": [17]}  # the only form production requests below the last layer
+    unreserved = {
+        "post_block": [16]
+    }  # not graph-safe: the fork writes nothing, observed only
     log = art_dir / f"prefix_{tag}.log"
     args = _args(
         qwen_snapshot,
@@ -560,7 +563,7 @@ def _prefix_arm(
         rows, usage = {}, {}
         for key, msgs in (("A", a_msgs), ("B", b_msgs), ("A_again", a_msgs)):
             ctag = f"p{key.lower()}-{tag}"
-            out = cap.request(base, root, ctag, msgs, hooks)
+            out = cap.request(base, root, ctag, msgs, {**hooks, **unreserved})
             usage[key] = _cached(out["usage"])
             m[f"after_{key}"] = _cache_metrics(base)
             try:
@@ -572,6 +575,18 @@ def _prefix_arm(
                     "cached_tokens": usage[key],
                     "files_over_time": cap.diagnose(root, ctag, hooks),
                 }
+            if key == "A":
+                try:
+                    post = cap.load(root, ctag, unreserved)
+                    res["unreserved_post_block_16_equals_pre_attn_17"] = bool(
+                        key in rows
+                        and np.array_equal(
+                            post.arrays[(16, "post_block")],
+                            rows[key].arrays[(17, "pre_attn")],
+                        )
+                    )
+                except Exception as e:
+                    res["unreserved_post_block_16_equals_pre_attn_17"] = repr(e)[:200]
         res["cached_tokens"] = usage
         res["metrics_dump"] = m
     common = next(
