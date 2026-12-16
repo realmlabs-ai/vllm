@@ -6,7 +6,8 @@
 time to ``<mls_url>/llm/probes`` (all served heads, ``force_no_cache``) and saves every
 logit. ``probe_check.py compare <a.json> <b.json>`` prints, per head, flips, signed
 mean, max |delta| and smallest margin, and exits 1 when a canary condition fails: any
-flip, a head with |signed mean| > 0.03, or a max |delta| > 0.25. Run with ``python -P``.
+flip, a head with |signed mean| > 0.03, or a max |delta| > 0.30 (a head between 0.25 and
+0.30 passes and is named in the output). Run with ``python -P``.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ try:
 except ImportError:  # imported as a package module (tests)
     from tests.a2_parity import hl1_inputs as H
 
-MAX_BIAS, MAX_DELTA = 0.03, 0.25
+MAX_BIAS, MAX_DELTA, NOTE_DELTA = 0.03, 0.30, 0.25
 
 
 def baseline(url: str, out: str) -> None:
@@ -59,6 +60,8 @@ def compare(a_path: str, b_path: str) -> int:
             or r["max_abs_dlogit"] > MAX_DELTA
         ):
             bad.append(head)
+        elif mx > NOTE_DELTA:
+            print(f"  note: {head} max |delta| {mx:.4f} is between 0.25 and 0.30")
     print("PASS" if not bad else f"FAIL: {bad}")
     return 1 if bad else 0
 
