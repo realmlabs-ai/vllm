@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import gc
 import json
+import os
 import tempfile
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -271,15 +272,11 @@ def test_c2_graph_vs_eager(
 
 
 CONCURRENCY = (
-    1,
-    2,
-    3,
-    5,
-    8,
-    17,
-    33,
-    64,
-)  # odd sizes pad up to the next graph capture size
+    tuple(  # odd sizes pad up to the next graph capture size; narrowed on a shared box
+        int(x)
+        for x in os.environ.get("A2_C3_CONCURRENCY", "1,2,3,5,8,17,33,64").split(",")
+    )
+)
 GENERATED = 16
 
 
