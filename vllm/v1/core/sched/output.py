@@ -60,6 +60,20 @@ class NewRequestData:
     # DeepSeek-V4.1 only: SWA bounded replay; see Request.replay_start.
     replay_start: int = 0
 
+    # The original client-supplied request id (the id the API returned).
+    # ``req_id`` is the vLLM-internal id; this carries the client id so the
+    # worker (e.g. capture) can surface it for attribution. Optional/None-safe.
+    client_request_id: str | None = None
+
+    # Capture activation-store write-through (None unless the request
+    # carries a capture spec): the request's prompt block hashes and the
+    # granularity they were computed at. Lets the worker content-address
+    # captured prompt residuals into the activation store. The hash block
+    # size travels with the hashes because it can differ from the
+    # scheduler's KV block size (hybrid / context-parallel configs).
+    capture_block_hashes: list[bytes] | None = None
+    capture_hash_block_size: int = 0
+
     @classmethod
     def from_request(
         cls,
@@ -68,7 +82,11 @@ class NewRequestData:
         prefill_token_ids: list[int],
         uses_mrope: bool = False,
         strip_computed_prompt_embeds: bool = False,
+        hash_block_size: int = 0,
     ) -> "NewRequestData":
+        has_capture = request.sampling_params is not None and bool(
+            request.sampling_params.capture
+        )
         prompt_embeds = request.prompt_embeds
         is_token_ids = request.prompt_is_token_ids
         offset = 0
@@ -92,8 +110,11 @@ class NewRequestData:
             prompt_embeds=prompt_embeds,
             prompt_is_token_ids=is_token_ids,
             prompt_embeds_offset=offset,
+            client_request_id=request.external_req_id,
             prefill_token_ids=prefill_token_ids,
             replay_start=request.replay_start,
+            capture_block_hashes=(list(request.block_hashes) if has_capture else None),
+            capture_hash_block_size=hash_block_size if has_capture else 0,
         )
 
     def __setstate__(self, state: dict) -> None:
