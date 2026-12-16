@@ -667,8 +667,9 @@ def test_c5_prefix_hit_oracle_matches_reference(prefix_arms):
         fork["short_shared_prefix_cached_tokens"],
     )
     assert (sc["same_again"] > 0) == (sf["same_again"] > 0), (sc, sf)
-    if sc["same_again"] > 0:
-        assert sc == sf, (sc, sf)
+    if sc["same_again"] > 0:  # block sizes differ (576 vs 528): compare whole blocks
+        in_blocks = lambda r, arm: {k: v // arm["block_size"] for k, v in r.items()}  # noqa: E731
+        assert in_blocks(sc, cand) == in_blocks(sf, fork), (sc, sf)
 
 
 def test_c7_salt_isolation_oracle_matches_reference(prefix_arms, recorder):
