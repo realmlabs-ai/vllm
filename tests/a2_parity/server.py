@@ -84,7 +84,7 @@ def serve(
         "--port",
         str(port),
         *args,
-        # shared-box sizing (--gpu-memory-utilization, --max-num-seqs ...); later flags win
+        # shared-box sizing flags (memory utilization, max-num-seqs); later flags win
         *shlex.split(os.environ.get("A2_SERVER_EXTRA_ARGS", "")),
     ]
     log_path.with_name(log_path.name + ".cmdline.json").write_text(json.dumps(argv))

@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Stop a run on a shared GPU box: total GPU memory above a limit, or a STOP file.
 
-``python -P gpu_guard.py <pgid> <limit_mib> <stop_file> <log>`` polls ``nvidia-smi`` every
+``python -P gpu_guard.py <pgid> <limit_mib> <stop_file> <log>`` polls nvidia-smi each
 second; on the first breach it writes the reason to ``log`` and sends SIGTERM (SIGKILL
 after 30 s) to process group ``pgid``. It touches nothing else. The service-side stops
-(readyz, requests, identity) belong to the box owner, who ends the run with the STOP file.
+(readyz, requests, identity) belong to the box owner, who ends the run with STOP.
 """
 
 from __future__ import annotations
