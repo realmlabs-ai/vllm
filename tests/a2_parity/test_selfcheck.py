@@ -335,3 +335,26 @@ def test_shared_gpu_gate_allows_only_the_listed_resident_pids_and_baseline():
 
     assert gpu_guard.breach(93001, 93000, pathlib.Path("/nonexistent/x")) is not None
     assert gpu_guard.breach(92000, 93000, pathlib.Path("/nonexistent/x")) is None
+
+
+def test_probe_check_compare_passes_close_passes_and_fails_biased_logits(tmp_path):
+    from tests.a2_parity import hl1_inputs as H
+    from tests.a2_parity import probe_check as pc
+
+    def dump(name, shift):
+        resp = {
+            "results": [
+                {"probe": h, "logit": -2.0 + shift, "threshold": 0.5, "decision": False}
+                for h in H.SERVED_HEADS
+            ]
+        }
+        body = {
+            "set_sha256": H.set_sha256(),
+            "responses": {c["id"]: resp for c in H.build()},
+        }
+        (tmp_path / name).write_text(__import__("json").dumps(body))
+        return str(tmp_path / name)
+
+    a, b, c = dump("a.json", 0.0), dump("b.json", 0.01), dump("c.json", 0.5)
+    assert pc.compare(a, b) == 0
+    assert pc.compare(a, c) == 1
