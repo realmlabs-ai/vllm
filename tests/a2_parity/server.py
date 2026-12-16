@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shlex
 import signal
 import socket
 import subprocess
@@ -83,6 +84,8 @@ def serve(
         "--port",
         str(port),
         *args,
+        # shared-box sizing (--gpu-memory-utilization, --max-num-seqs ...); later flags win
+        *shlex.split(os.environ.get("A2_SERVER_EXTRA_ARGS", "")),
     ]
     log_path.with_name(log_path.name + ".cmdline.json").write_text(json.dumps(argv))
     with open(log_path, "wb") as log:

@@ -241,11 +241,16 @@ def gpu_state() -> dict:
     )
 
 
-def is_idle(state: dict, mem_limit_mib: int) -> bool:
-    return (
-        not state["compute_processes"]
-        and max(state["mem_used_mib"], default=0) <= mem_limit_mib
-    )
+def is_idle(
+    state: dict, mem_limit_mib: int, allow_pids: frozenset = frozenset()
+) -> bool:
+    """Idle: no compute process outside ``allow_pids`` and memory in use <= the limit.
+
+    ``allow_pids`` (``A2_IDLE_ALLOW_PIDS``) is for a shared box whose resident service is drained and
+    baselined: those pids are expected, and ``A2_IDLE_MEM_MIB`` is set to their baseline.
+    """
+    others = [p for p in state["compute_processes"] if p["pid"] not in allow_pids]
+    return not others and max(state["mem_used_mib"], default=0) <= mem_limit_mib
 
 
 def without_own_process(state: dict, own_pid: str, own_mib: int) -> dict:
@@ -273,7 +278,8 @@ def gpu_idle() -> tuple[bool, dict]:
             if p == own
         )
         state = without_own_process(state, own, mib)
-    return is_idle(state, int(os.environ.get("A2_IDLE_MEM_MIB", "512"))), state
+    allow = frozenset(filter(None, os.environ.get("A2_IDLE_ALLOW_PIDS", "").split(",")))
+    return is_idle(state, int(os.environ.get("A2_IDLE_MEM_MIB", "512")), allow), state
 
 
 def require_idle(wait_s: float | None = None) -> dict:

@@ -314,3 +314,24 @@ def test_capture_diagnosis_records_an_unfinished_file_and_its_completion(tmp_pat
     ]
     assert out[0]["size"] == 0 and out[0]["has_shape"] is False
     assert out[-1]["size"] == 8 and out[-1]["has_shape"] is True and out[-1]["t"] < 5
+
+
+def test_shared_gpu_gate_allows_only_the_listed_resident_pids_and_baseline():
+    from tests.a2_parity import budget, gpu_guard
+
+    state = {
+        "compute_processes": [{"pid": "10", "name": "a"}, {"pid": "11", "name": "b"}],
+        "mem_used_mib": [67928],
+    }
+    assert not budget.is_idle(state, 512)
+    assert budget.is_idle(state, 68500, frozenset({"10", "11"}))
+    assert not budget.is_idle(
+        state, 68500, frozenset({"10"})
+    )  # an unlisted process is foreign
+    assert not budget.is_idle(
+        state, 60000, frozenset({"10", "11"})
+    )  # memory above the baseline
+    import pathlib
+
+    assert gpu_guard.breach(93001, 93000, pathlib.Path("/nonexistent/x")) is not None
+    assert gpu_guard.breach(92000, 93000, pathlib.Path("/nonexistent/x")) is None
