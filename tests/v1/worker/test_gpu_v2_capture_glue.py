@@ -286,3 +286,18 @@ def test_capture_add_disabled_is_noop():
 
     assert gate.registered == {} and gate.dropped == []
     assert glue.registered_calls == []
+
+
+def test_capture_suspended_skips_warmup_requests_and_restores():
+    gate, mgr = _FakeGate(), _FakeManager()
+    glue = _AddGlue(gate, mgr)
+
+    with glue.capture_suspended():
+        glue._capture_add_request(_new_req("_warmup_0_", {}), was_present=False)
+        glue._capture_finish_request("_warmup_0_")
+
+    assert glue.registered_calls == [] and gate.registered == {}
+    assert gate.dropped == []
+
+    glue._capture_add_request(_new_req("real", {"c": {}}), was_present=False)
+    assert glue.registered_calls == ["real"]

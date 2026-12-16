@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import functools
 import gc
 import sys
 from collections.abc import Callable, Generator, Sequence
@@ -35,6 +36,17 @@ from vllm.v1.worker.extensible_kv_cache import (
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 logger = init_logger(__name__)
+
+
+def _capture_suspended(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Run a warm-up entry point with activation capture suspended."""
+
+    @functools.wraps(fn)
+    def wrapper(model_runner: GPUModelRunner, *args: Any, **kwargs: Any) -> Any:
+        with model_runner.capture_suspended():
+            return fn(model_runner, *args, **kwargs)
+
+    return wrapper
 
 
 def _reserved_block_count(
@@ -560,6 +572,7 @@ def _measure_sizing_step(model_runner: GPUModelRunner) -> Generator[None]:
 
 
 @torch.inference_mode()
+@_capture_suspended
 def run_kv_cache_sizing_warmup(
     model_runner: GPUModelRunner,
     worker_execute_model: Callable[[SchedulerOutput], Any],
@@ -634,6 +647,7 @@ def run_kv_cache_sizing_warmup(
 
 
 @torch.inference_mode()
+@_capture_suspended
 def warmup_kernels(
     model_runner: GPUModelRunner,
     worker_execute_model: Callable[[SchedulerOutput], Any],
