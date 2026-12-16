@@ -358,3 +358,29 @@ def test_probe_check_compare_passes_close_passes_and_fails_biased_logits(tmp_pat
     a, b, c = dump("a.json", 0.0), dump("b.json", 0.01), dump("c.json", 0.5)
     assert pc.compare(a, b) == 0
     assert pc.compare(a, c) == 1
+
+
+def test_every_gpu_test_resolves_its_fixtures():
+    """A GPU test that names a missing fixture fails at setup and costs a window."""
+    import subprocess
+    import sys
+
+    out = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "--setup-plan",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            str(HERE),
+        ],
+        capture_output=True,
+        text=True,
+        cwd=HERE.parent.parent,
+    )
+    assert (
+        "fixture" not in out.stdout.lower() or "not found" not in out.stdout.lower()
+    ), out.stdout[-1500:]
+    assert out.returncode in (0, 5), out.stdout[-1500:]

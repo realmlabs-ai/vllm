@@ -18,6 +18,7 @@ server reads it from the HF cache), ``A2_INSTR_LOG`` (optional tracing, see ``in
 from __future__ import annotations
 
 import os
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -56,6 +57,11 @@ def _start_args(snapshot, root, ranking, mls, sae_repo, tag, util):
         "--neuron-steering-ranking", ranking, "--capture-activation-cache-gb", "2.0",
         *[x for k in keys for x in ("--capture-graphsafe-key", k)],
     ]  # fmt: skip
+
+
+@pytest.fixture(scope="module")
+def root(art_dir) -> Path:
+    return Path(tempfile.mkdtemp(prefix="a2-cap-", dir=art_dir))
 
 
 @pytest.mark.parametrize("arm", ["cand", "fork"])
