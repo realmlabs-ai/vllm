@@ -24,6 +24,7 @@ for ``integrations/vllm_streaming`` and ``src`` on the child's path), ``A2_STREA
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import subprocess
 import tempfile
