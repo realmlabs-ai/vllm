@@ -415,11 +415,61 @@ def test_c3_rows_detect_stale_rows_and_structure_problems():
         return {t: np.unique(r.choice(65536, 50, replace=False)) for t in range(n)}
 
     alone = [rows(1, 30), rows(2, 40), rows(3, 20)]
+    tokens = [[1, 2, 3] + [10 * k + t for t in range(40)] for k in range(3)]
     conc = [dict(a) for a in alone]
-    assert C.stale_rows(alone, conc) == []
+    res = C.stale_rows(alone, conc, tokens)
+    assert all(v == [] for v in res.values())
     assert C.agreement(alone[0], conc[0]) == 1.0
-    conc[1][5] = alone[0][7]  # a row served from another prompt
-    assert [s[:2] for s in C.stale_rows(alone, conc)] == [(1, 5)]
+    conc[1][5] = alone[0][
+        7
+    ]  # a row served from another prompt, prefixes differ at 5 and 7
+    res = C.stale_rows(alone, conc, tokens)
+    assert (
+        [s[:2] for s in res["asserted"]] == [(1, 5)] == [s[:2] for s in res["strict"]]
+    )
+    assert [s[:2] for s in res["near_exact"]] == [(1, 5)]
     p = C.structure_problems(3, {0: np.array([1]), 1: np.array([], dtype=np.int64)})
     assert p["missing_rows"] == [2] and p["empty_rows"] == [1]
     assert C.make_prompt(1, 50) == C.make_prompt(1, 50) != C.make_prompt(2, 50)
+
+
+def test_c3_stale_criterion_skips_rows_that_share_a_token_prefix():
+    import numpy as np
+
+    from tests.a2_parity import c3_rows as C
+
+    own0 = np.arange(50)
+    # prompt 0 and 1 share tokens [7, 8]; their position-1 rows are meant to be equal
+    alone = [{0: own0, 1: np.arange(200, 250)}, {0: own0, 1: np.arange(100, 150)}]
+    conc = [{0: own0, 1: np.arange(100, 150)}, {0: own0, 1: np.arange(100, 150)}]
+    tokens = [[7, 8, 1], [7, 8, 2]]
+    res = C.stale_rows(alone, conc, tokens)
+    assert (0, 1) in [
+        s[:2] for s in res["strict"]
+    ]  # strict sees the shared row as a better match
+    assert (
+        res["prefix"] == [] and res["asserted"] == []
+    )  # the shared prefix is not stale
+    tokens = [[7, 8, 1], [7, 9, 2]]  # prefixes differ at position 1
+    res = C.stale_rows(alone, conc, tokens)
+    assert (0, 1) in [s[:2] for s in res["prefix"]]
+    assert C.common_prefix([1, 2, 3], [1, 2, 4]) == 2
+
+
+def test_c3_compare_applies_the_agreed_thresholds():
+    from tests.a2_parity import c3_compare
+
+    def arm(stale, agree, asserted=0):
+        n = {"strict": stale, "prefix": stale, "asserted": asserted}
+        return {
+            "c3": {
+                "n_stale": n,
+                "stale": {"near_exact": []},
+                "agreement": agree,
+            }
+        }
+
+    assert c3_compare.compare(arm(3, [0.9, 1.0]), arm(3, [0.91, 0.99])) == []
+    assert len(c3_compare.compare(arm(4, [0.9]), arm(3, [0.9]))) == 2  # strict + prefix
+    assert len(c3_compare.compare(arm(0, [0.89]), arm(0, [0.92]))) == 1  # 0.03 apart
+    assert c3_compare.compare(arm(0, [1.0], asserted=1), arm(0, [1.0]))
