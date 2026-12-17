@@ -48,9 +48,8 @@ PROMPT_WORDS = [150, 300, 500, 700, 900, 1100, 1300, 1500]
 GRAPHSAFE = "17:pre_attn,20:pre_attn,21:pre_attn"
 
 
-@contextlib.contextmanager
-def _managed_mls(python, front, art_dir, tag, qwen_snapshot, ranking):
-    mls_bin = os.environ["A2_MLS_MANAGED_BIN"]
+def managed_env(python, front, art_dir, tag, qwen_snapshot, ranking):
+    """Environment of one managed ``ml-service`` boot, and its port."""
     mls_tree = os.environ["A2_STREAMING_MLS"]
     site = os.environ["A2_STREAMING_SITE"]
     port, child_port = free_port(), free_port()
@@ -58,6 +57,22 @@ def _managed_mls(python, front, art_dir, tag, qwen_snapshot, ranking):
     hub = str(Path(qwen_snapshot).resolve().parents[2])
     child_path = os.pathsep.join(
         [*front, f"{mls_tree}/integrations/vllm_streaming", f"{mls_tree}/src", site]
+    )
+    gate = tmp / "steering-gate.json"
+    # MLS refuses a steering ranking without a gate; this inert one (never trips) is a stand-in
+    # because steering requests are not exercised here.
+    gate.write_text(
+        json.dumps(
+            {
+                "layer": 1,
+                "pos": 0,
+                "mu": [0.0] * 4096,
+                "sd": [1.0] * 4096,
+                "w": [0.0] * 4096,
+                "b": 0.0,
+                "thr": 1e9,
+            }
+        )
     )
     env = {
         **os.environ,
@@ -90,6 +105,7 @@ def _managed_mls(python, front, art_dir, tag, qwen_snapshot, ranking):
         "LLM_SERVICE_PROBES_REVISION": os.environ["A2_MLS_PROBES_REV"],
         "LLM_SERVICE_THRESHOLDS_FILE": str(tmp / "no-such-thresholds.json"),
         "LLM_SERVICE_NEURON_STEERING_RANKING": ranking,
+        "LLM_SERVICE_NEURON_STEERING_GATE": str(gate),
         "ML_SERVICE_HOST": "127.0.0.1",
         "ML_SERVICE_PORT": str(port),
         "HF_HUB_CACHE": hub,
@@ -98,6 +114,13 @@ def _managed_mls(python, front, art_dir, tag, qwen_snapshot, ranking):
         "PYTHONSAFEPATH": "1",
         "A2_INSTR_LOG": str(art_dir / f"managed_{tag}.instr.jsonl"),
     }
+    return env, port
+
+
+@contextlib.contextmanager
+def _managed_mls(python, front, art_dir, tag, qwen_snapshot, ranking):
+    mls_bin = os.environ["A2_MLS_MANAGED_BIN"]
+    env, port = managed_env(python, front, art_dir, tag, qwen_snapshot, ranking)
     log = art_dir / f"managed_mls_{tag}.log"
     with open(log, "wb") as fh:
         proc = subprocess.Popen(
@@ -298,3 +321,33 @@ def test_managed_mls_c3_and_hl1_with_consumers_live(
         "has_lens_streaming": True,
         "graphsafe_keys": 34,
     }, cl
+
+
+def test_managed_mls_env_builds_the_router(
+    request, qwen_snapshot, ranking_path, art_dir
+):
+    """Config check without a GPU: MLS accepts this environment (a refused one costs a window).
+
+    Run with CUDA hidden; ``build_router`` reads the steering gate/ranking and the signal settings.
+    """
+    mls_bin = os.environ.get("A2_MLS_MANAGED_BIN")
+    if not (mls_bin and os.environ.get("A2_MLS_PROBES_REV")):
+        pytest.skip("A2_MLS_MANAGED_BIN / A2_MLS_PROBES_REV not set")
+    python, front = _arm_python_and_path("fork", request)
+    env, _ = managed_env(
+        python, front, art_dir, "cfgcheck", qwen_snapshot, ranking_path
+    )
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    mls_python = str(Path(mls_bin).with_name("python"))
+    out = subprocess.run(
+        [
+            mls_python,
+            "-c",
+            "from realm.ml.llm.routes import build_router; build_router()",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert out.returncode == 0, out.stderr[-1500:]
