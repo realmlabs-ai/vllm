@@ -66,7 +66,7 @@ def _reference(layer, x, specs):
 
 
 @pytest.mark.parametrize("layer", [3, 4])
-def test_op_matches_veers_formulas_and_leaves_the_rest_alone(layer):
+def test_op_matches_reference_formulas_and_leaves_the_rest_alone(layer):
     x = (torch.randn(T, WIDTH) * 2).to(torch.bfloat16)
     specs = _token_specs()
     out = _op(layer, x, specs)
