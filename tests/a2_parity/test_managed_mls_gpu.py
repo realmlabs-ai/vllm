@@ -26,7 +26,6 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import signal
 import subprocess
 import tempfile
 import time
@@ -40,6 +39,7 @@ from tests.a2_parity import c3_rows as C
 from tests.a2_parity import hl1_inputs as H
 from tests.a2_parity import probe_check
 from tests.a2_parity.server import free_port, http_json
+from tests.a2_parity.teardown import stop_child
 from tests.a2_parity.test_streaming_start_gpu import ARMS, _arm_python_and_path
 
 pytestmark = pytest.mark.a2_gpu
@@ -155,46 +155,7 @@ def _managed_mls(python, front, art_dir, tag, qwen_snapshot, ranking):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
-        _stop_child(env["VLLM_CHILD_PORT"])
-
-
-def _child_pgids(port: str) -> set[int]:
-    """Process groups of the vLLM child serving ``--port <port>`` (the supervisor gives it its own)."""
-    out = set()
-    for d in Path("/proc").glob("[0-9]*"):
-        try:
-            argv = (d / "cmdline").read_bytes().decode(errors="replace").split("\0")
-            if (
-                "vllm.entrypoints.openai.api_server" in argv
-                and argv[argv.index("--port") + 1] == port
-            ):
-                out.add(os.getpgid(int(d.name)))
-        except (OSError, ValueError, IndexError, ProcessLookupError):
-            continue
-    return out
-
-
-def _group_alive(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-
-
-def _stop_child(port: str) -> None:
-    """Stop the managed child of this boot by its process group; it outlives a SIGTERM to MLS."""
-    for pgid in _child_pgids(port):
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(pgid, signal.SIGTERM)
-        deadline = time.time() + 120
-        while _group_alive(pgid) and time.time() < deadline:
-            time.sleep(1)
-        if _group_alive(pgid):
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(pgid, signal.SIGKILL)
-            time.sleep(3)
-        assert not _group_alive(pgid), f"child group {pgid} (port {port}) did not stop"
+        stop_child(env["VLLM_CHILD_PORT"])
 
 
 def _saes(mls: str, prompt: str) -> dict:

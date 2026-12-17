@@ -473,3 +473,43 @@ def test_c3_compare_applies_the_agreed_thresholds():
     assert len(c3_compare.compare(arm(4, [0.9]), arm(3, [0.9]))) == 2  # strict + prefix
     assert len(c3_compare.compare(arm(0, [0.89]), arm(0, [0.92]))) == 1  # 0.03 apart
     assert c3_compare.compare(arm(0, [1.0], asserted=1), arm(0, [1.0]))
+
+
+def test_stop_child_stops_only_the_process_group_serving_that_port():
+    import subprocess
+    import sys
+
+    from tests.a2_parity import teardown as T
+
+    def spawn(port, trap=False, member=False):
+        code = "import signal,subprocess,time\n"
+        if trap:
+            code += "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        if member:  # a process in the same group, like the EngineCore
+            code += "subprocess.Popen(['sleep', '600'])\n"
+        code += "time.sleep(600)"
+        return subprocess.Popen(
+            [sys.executable, "-c", code, T.API_SERVER, "--port", port],
+            start_new_session=True,
+        )
+
+    target, other = spawn("45123", member=True), spawn("45124")
+    unrelated = subprocess.Popen(["sleep", "600"], start_new_session=True)
+    stubborn = spawn("45125", trap=True)  # ignores SIGTERM: needs the SIGKILL step
+    procs = (target, other, unrelated, stubborn)
+    try:
+        assert T.child_pgids("45123") == {target.pid}
+        assert T.child_pgids("99999") == set()
+        T.stop_child("45123", wait_s=5)
+        target.wait(timeout=5)
+        assert not T.group_alive(target.pid)
+        assert other.poll() is None and unrelated.poll() is None
+        T.stop_child("99999", wait_s=1)  # nothing to stop
+        T.stop_child("45125", wait_s=2)
+        stubborn.wait(timeout=5)
+        assert stubborn.returncode == -9 and other.poll() is None
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
