@@ -19,12 +19,14 @@ from tests.a2_parity.test_managed_mls_gpu import managed_env
 from tests.a2_parity.test_streaming_start_gpu import _arm_python_and_path
 
 _CONFIG_SCRIPT = """
-import json
+import json, os, sys
 from realm.ml.llm.routes import build_router
 from realm.ml.vllm.supervisor import VLLMChild, _child_configs_from_env
 build_router()
 (cfg,) = _child_configs_from_env()
 print(json.dumps(VLLMChild(cfg)._args()))
+sys.stdout.flush()
+os._exit(0)  # the router starts threads that abort the interpreter at normal exit
 """
 
 
@@ -43,6 +45,8 @@ def test_managed_mls_env_builds_the_router(
         python, front, art_dir, "cfgcheck", qwen_snapshot, ranking_path
     )
     env["CUDA_VISIBLE_DEVICES"] = ""
+    # the managed service learns its child URL only after the child starts; any URL builds the router
+    env["VLLM_HS_URL"] = "http://127.0.0.1:9"
     mls_python = str(Path(mls_bin).with_name("python"))
     out = subprocess.run(
         [
@@ -57,6 +61,7 @@ def test_managed_mls_env_builds_the_router(
     )
     assert out.returncode == 0, out.stderr[-1500:]
     argv = json.loads(out.stdout.strip().splitlines()[-1])
+    (art_dir / "managed_child_argv.json").write_text(json.dumps(argv, indent=1))
     assert any(a.startswith("sae_streaming:") for a in argv), argv
     assert any(a.startswith("lens_streaming:") for a in argv), argv
     assert argv.count("--capture-graphsafe-key") == 34, argv.count(
