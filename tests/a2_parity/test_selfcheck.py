@@ -513,3 +513,78 @@ def test_stop_child_stops_only_the_process_group_serving_that_port():
             if p.poll() is None:
                 p.kill()
             p.wait()
+
+
+def test_canary_checks_pass_against_a_consistent_fake_mls_and_fail_on_a_stale_one():
+    import hashlib
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import numpy as np
+
+    from tests.a2_parity import canary_checks as K
+
+    stale = {"on": False}
+
+    def rows_for(prompt):
+        toks = [hash((prompt, i)) % 50000 for i in range(len(prompt.split()) * 2)]
+        idx, vals = [], []
+        for t in range(len(toks)):
+            seed = int(hashlib.sha256(f"{prompt[:20]}{t}".encode()).hexdigest()[:8], 16)
+            if (
+                stale["on"]
+                and prompt.startswith(K.C.make_prompt(101, 300)[:20])
+                and t == 5
+            ):
+                seed = int(
+                    hashlib.sha256(
+                        f"{K.C.make_prompt(100, 150)[:20]}7".encode()
+                    ).hexdigest()[:8],
+                    16,
+                )
+            for f in np.unique(
+                np.random.default_rng(seed).choice(65536, 50, replace=False)
+            ):
+                idx.append([t, int(f)])
+                vals.append(1.0)
+        return {
+            "tokens": toks,
+            "sparse_activations_indices": idx,
+            "sparse_activations_values": vals,
+        }
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+            if self.path == "/llm/saes":
+                data = json.dumps(rows_for(body["prompt"])).encode()
+                ctype = "application/json"
+            elif self.path == "/llm/probes":
+                data, ctype = b"{}", "application/json"
+            else:
+                chunk = json.dumps(
+                    {"choices": [{"delta": {"realm_signals": {"a": [1]}}}]}
+                )
+                data = f"data: {chunk}\n\ndata: [DONE]\n\n".encode()
+                ctype = "text/event-stream"
+            self.send_response(200)
+            self.send_header("content-type", ctype)
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        words = [20, 25, 30]
+        assert K.run(url, words)["pass"]
+        stale["on"] = True
+        bad = K.run(url, words)
+        assert not bad["pass"]
+    finally:
+        srv.shutdown()
