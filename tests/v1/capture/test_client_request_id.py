@@ -25,9 +25,7 @@ from vllm.v1.capture.manager import CaptureManager
 from vllm.v1.capture.plan import CaptureBatchView
 from vllm.v1.capture.types import CaptureSpec, VllmInternalRequestId
 from vllm.v1.core.sched.output import NewRequestData
-from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.request import Request
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -229,3 +227,27 @@ def test_filesystem_json_includes_client_request_id(tmp_path: pathlib.Path) -> N
     sidecar = json.loads(sidecar_path.read_text())
     assert sidecar["client_request_id"] == client_id
     assert sidecar["request_id"] == internal_id
+
+
+def test_planning_and_dispatch_refuse_to_run_during_cuda_graph_capture(monkeypatch):
+    mgr = CaptureManager(
+        consumers=(),
+        consumer_specs=(),
+        num_hidden_layers=4,
+        hidden_size=8,
+        model_dtype=torch.float32,
+        device="cpu",
+    )
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    batch_view = CaptureBatchView(
+        req_ids=[],
+        num_prompt_tokens=[],
+        num_computed_tokens=[],
+        num_scheduled_tokens=[],
+        token_offsets=[],
+    )
+    with pytest.raises(AssertionError, match="capture_suspended"):
+        mgr.build_step_plan(batch_view)
+    with pytest.raises(AssertionError, match="capture_suspended"):
+        mgr.dispatch_step_captures(None)

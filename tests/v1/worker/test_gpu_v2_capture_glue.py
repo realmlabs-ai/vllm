@@ -9,11 +9,14 @@ plane and managers are exercised separately in ``tests/v1/capture``.
 
 from __future__ import annotations
 
+import contextlib
 import threading
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
+from vllm.v1.worker.gpu import warmup
 from vllm.v1.worker.gpu.capture_runner_mixin import CaptureRunnerMixin
 
 
@@ -286,3 +289,45 @@ def test_capture_add_disabled_is_noop():
 
     assert gate.registered == {} and gate.dropped == []
     assert glue.registered_calls == []
+
+
+def test_capture_suspended_skips_warmup_requests_and_restores():
+    gate, mgr = _FakeGate(), _FakeManager()
+    glue = _AddGlue(gate, mgr)
+
+    with glue.capture_suspended():
+        glue._capture_add_request(_new_req("_warmup_0_", {}), was_present=False)
+        glue._capture_finish_request("_warmup_0_")
+
+    assert glue.registered_calls == [] and gate.registered == {}
+    assert gate.dropped == []
+
+    glue._capture_add_request(_new_req("real", {"c": {}}), was_present=False)
+    assert glue.registered_calls == ["real"]
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [
+        warmup.warmup_kernels,
+        warmup.run_kv_cache_sizing_warmup,
+        warmup.run_mixed_prefill_decode_warmup,
+        warmup.run_context_prefill_warmup,
+    ],
+)
+def test_warmups_that_synthesize_requests_run_capture_suspended(fn):
+    seen = []
+
+    class _Runner:
+        @contextlib.contextmanager
+        def capture_suspended(self):
+            seen.append("enter")
+            try:
+                yield
+            finally:
+                seen.append("exit")
+
+    # Missing arguments make the body fail right after the wrapper opened the context.
+    with pytest.raises(TypeError):
+        fn(_Runner())
+    assert seen == ["enter", "exit"]

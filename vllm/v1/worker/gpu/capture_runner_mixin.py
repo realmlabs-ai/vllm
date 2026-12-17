@@ -17,6 +17,8 @@ or capture specs past ``add_requests``.
 from __future__ import annotations
 
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 from vllm.distributed.parallel_state import get_tp_group
@@ -42,6 +44,7 @@ class CaptureRunnerMixin:
 
     # ---- state (set by _init_capture_state) -------------------------------
     _capture_feature_enabled: bool = False
+    _capture_suspended: bool = False
     _capture_manager: Any = None
     _capture_step_gate: Any = None
     _capture_validators: list[Any]
@@ -148,6 +151,19 @@ class CaptureRunnerMixin:
 
     # ---- request lifecycle -------------------------------------------------
 
+    @contextmanager
+    def capture_suspended(self) -> Iterator[None]:
+        """Engine warm-up requests are synthetic: do not capture or dispatch them.
+
+        A request admitted here would reach the consumers' sinks (and start their
+        threads) before the engine has captured its CUDA graphs.
+        """
+        prev, self._capture_suspended = self._capture_suspended, True
+        try:
+            yield
+        finally:
+            self._capture_suspended = prev
+
     def _capture_add_request(
         self, new_req_data: NewRequestData, was_present: bool
     ) -> None:
@@ -172,7 +188,7 @@ class CaptureRunnerMixin:
         avoiding the manager's duplicate-register error and preserving any
         rows already captured before preemption.
         """
-        if not self._capture_feature_enabled:
+        if not self._capture_feature_enabled or self._capture_suspended:
             return
         req_id = new_req_data.req_id
         mgr = self._capture_manager
@@ -192,7 +208,7 @@ class CaptureRunnerMixin:
 
     def _capture_finish_request(self, req_id: str) -> None:
         """Drop a finished request from the gate and finalize its capture."""
-        if not self._capture_feature_enabled:
+        if not self._capture_feature_enabled or self._capture_suspended:
             return
         if self._capture_step_gate is not None:
             self._capture_step_gate.drop(req_id)
