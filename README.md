@@ -14,6 +14,8 @@ vLLM with activation steering and activation capture
 
 ## About This Fork
 
+> Where this fork comes from, what RhizoNymph and Realm each added, and which branch is current: [FORK_README.md](FORK_README.md). This branch (`feat/integration`) is the **old line**; the current line is `base/upstream-88e21037`.
+
 This is a fork of [vLLM](https://github.com/vllm-project/vllm) that adds two
 interpretability subsystems wired directly into the model forward pass, built to
 the same production bar as the rest of the engine:
