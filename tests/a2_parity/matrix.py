@@ -79,6 +79,12 @@ CASES: tuple[Case, ...] = (
         "the deployed child starts with the streaming consumers, 34 graph-safe keys and CUDA graphs on",
     ),
     Case(
+        "C3_MANAGED",
+        MLS,
+        "vllm",
+        "C3 and the HL1 set through the managed MLS service with the streaming consumers live",
+    ),
+    Case(
         "HL1",
         MLS,
         "vllm",

@@ -403,3 +403,23 @@ def test_standin_consumer_is_registered_and_builds_its_spec():
         ]
     finally:
         sys.path.remove(str(standin))
+
+
+def test_c3_rows_detect_stale_rows_and_structure_problems():
+    import numpy as np
+
+    from tests.a2_parity import c3_rows as C
+
+    def rows(seed, n):
+        r = np.random.default_rng(seed)
+        return {t: np.unique(r.choice(65536, 50, replace=False)) for t in range(n)}
+
+    alone = [rows(1, 30), rows(2, 40), rows(3, 20)]
+    conc = [dict(a) for a in alone]
+    assert C.stale_rows(alone, conc) == []
+    assert C.agreement(alone[0], conc[0]) == 1.0
+    conc[1][5] = alone[0][7]  # a row served from another prompt
+    assert [s[:2] for s in C.stale_rows(alone, conc)] == [(1, 5)]
+    p = C.structure_problems(3, {0: np.array([1]), 1: np.array([], dtype=np.int64)})
+    assert p["missing_rows"] == [2] and p["empty_rows"] == [1]
+    assert C.make_prompt(1, 50) == C.make_prompt(1, 50) != C.make_prompt(2, 50)
