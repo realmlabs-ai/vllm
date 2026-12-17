@@ -323,6 +323,16 @@ def test_managed_mls_c3_and_hl1_with_consumers_live(
     }, cl
 
 
+_CONFIG_SCRIPT = """
+import json
+from realm.ml.llm.routes import build_router
+from realm.ml.vllm.supervisor import VLLMChild, _child_configs_from_env
+build_router()
+(cfg,) = _child_configs_from_env()
+print(json.dumps(VLLMChild(cfg)._args()))
+"""
+
+
 def test_managed_mls_env_builds_the_router(
     request, qwen_snapshot, ranking_path, art_dir
 ):
@@ -343,7 +353,7 @@ def test_managed_mls_env_builds_the_router(
         [
             mls_python,
             "-c",
-            "from realm.ml.llm.routes import build_router; build_router()",
+            _CONFIG_SCRIPT,
         ],
         env=env,
         capture_output=True,
@@ -351,3 +361,9 @@ def test_managed_mls_env_builds_the_router(
         timeout=600,
     )
     assert out.returncode == 0, out.stderr[-1500:]
+    argv = json.loads(out.stdout.strip().splitlines()[-1])
+    assert any(a.startswith("sae_streaming:") for a in argv), argv
+    assert any(a.startswith("lens_streaming:") for a in argv), argv
+    assert argv.count("--capture-graphsafe-key") == 34, argv.count(
+        "--capture-graphsafe-key"
+    )
