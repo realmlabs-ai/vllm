@@ -114,3 +114,54 @@ def test_child_starts_with_streaming_consumers_and_graphs(
         out["egress_failures"] = text.count("egress processing failed")
         recorder.add("STREAM_START", **{arm: out})
     assert out["egress_failures"] == 0, out
+
+
+@pytest.mark.parametrize("arm", ["cand", "fork"])
+def test_child_starts_with_cuda_thread_consumer_and_graphs(
+    arm, request, qwen_snapshot, ranking_path, root, art_dir, recorder
+):
+    """The same start-up with a stand-in consumer (no MLS, no SAE weights; runs anywhere).
+
+    The consumer starts a CUDA thread on its first capture, so any engine-internal request that
+    reaches it before graph capture breaks start-up; its log must list no synthetic request.
+    """
+    opt = "--a2-candidate-python" if arm == "cand" else "--a2-reference-python"
+    python = request.config.getoption(opt)
+    if not python:
+        pytest.skip(f"{opt} not given")
+    log = art_dir / f"standin_start_{arm}.log"
+    seen = art_dir / f"standin_start_{arm}.requests"
+    seen.unlink(missing_ok=True)
+    env = {
+        "PYTHONPATH": str(HERE / "standin"),
+        "A2_INSTR_LOG": str(art_dir / f"standin_start_{arm}.instr.jsonl"),
+    }
+    keys = dict.fromkeys(["17:pre_attn", *GRAPHSAFE_ALL])
+    args = [
+        "--model", qwen_snapshot, "--served-model-name", client.SERVED, "--dtype", "bfloat16",
+        "--gpu-memory-utilization", os.environ.get("A2_STREAMING_UTIL", "0.39"),
+        "--max-model-len", "262144", "--max-num-seqs", "64", "--enable-prefix-caching",
+        "--no-enable-log-requests", "--capture-consumers", f"filesystem:root={root}",
+        "--capture-consumers", f"standin_cuda:layer=17,hook=pre_attn,log={seen}",
+        "--neuron-steering-ranking", ranking_path, "--capture-activation-cache-gb", "2.0",
+        *[x for k in keys for x in ("--capture-graphsafe-key", k)],
+    ]  # fmt: skip
+    out = {"arm": f"standin_{arm}"}
+    try:
+        with serve(python, args, log, env) as base:
+            status, resp = http_json(
+                base + "/v1/chat/completions",
+                {"model": client.SERVED, "messages": [{"role": "user", "content": "Say hello."}],
+                 "max_tokens": 8, "temperature": 0.0},
+                timeout=600,
+            )  # fmt: skip
+            out.update(started=True, status=status)
+            assert status == 200, resp
+    except RuntimeError as e:
+        out.update(started=False, error=str(e)[:300])
+        raise
+    finally:
+        ids = seen.read_text().split() if seen.exists() else []
+        out["internal_requests"] = [i for i in ids if i.startswith("_")]
+        recorder.add("STREAM_START", **{f"standin_{arm}": out})
+    assert not out["internal_requests"], out
