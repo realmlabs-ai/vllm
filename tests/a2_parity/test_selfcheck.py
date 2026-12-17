@@ -515,7 +515,9 @@ def test_stop_child_stops_only_the_process_group_serving_that_port():
             p.wait()
 
 
-def _fake_mls(saes_cap=100, probe_cap=100, probe_code=None, delay=0.6):
+def _fake_mls(
+    saes_cap=100, probe_cap=100, probe_code=None, delay=0.6, empty_probe=False
+):
     """A fake MLS: per-endpoint in-flight cap answered with 503 (like the extract admission cap)."""
     import hashlib
     import json
@@ -570,7 +572,13 @@ def _fake_mls(saes_cap=100, probe_cap=100, probe_code=None, delay=0.6):
                 time.sleep(delay)
                 try:
                     if self.path == "/llm/probes":
-                        return self.reply(probe_code or 200)
+                        heads = [] if empty_probe else list(K.H.SERVED_HEADS)
+                        results = [
+                            {"probe": h, "prob": 0.5, "logit": 0.1} for h in heads
+                        ]
+                        return self.reply(
+                            probe_code or 200, json.dumps({"results": results}).encode()
+                        )
                     return self.reply(
                         200, json.dumps(rows_for(body["prompt"])).encode()
                     )
@@ -638,5 +646,39 @@ def test_canary_checks_fail_on_stale_rows_and_on_errors_other_than_503():
     try:
         res = K.run(url, words, min_saes_ok=3)
         assert not res["pass"] and "errors other than 503" in res["fail_reasons"]
+    finally:
+        srv.shutdown()
+
+
+def test_canary_checks_gate_probe_coverage_content_and_sae_overlap():
+    from tests.a2_parity import canary_checks as K
+
+    words = [20, 25, 30]
+    srv, url, _ = _fake_mls(
+        probe_cap=0
+    )  # every probe shed: the probe path was not exercised
+    try:
+        res = K.run(url, words, min_saes_ok=3)
+        assert not res["pass"] and "insufficient probe coverage" in res["fail_reasons"]
+        assert res["probes_concurrent"]["shed_503"] == 8
+    finally:
+        srv.shutdown()
+
+    srv, url, _ = _fake_mls(empty_probe=True)  # a 200 with an empty result list
+    try:
+        res = K.run(url, words, min_saes_ok=3)
+        assert not res["pass"] and "probe response content" in res["fail_reasons"]
+        assert res["probe_responses_incomplete"] == 8
+    finally:
+        srv.shutdown()
+
+    srv, url, _ = _fake_mls()
+    try:
+        res = K.run(url, words, min_saes_ok=3, min_saes_overlap=99)
+        assert (
+            not res["pass"]
+            and "insufficient concurrency overlap" in res["fail_reasons"]
+        )
+        assert K.run(url, words, min_saes_ok=3)["pass"]
     finally:
         srv.shutdown()

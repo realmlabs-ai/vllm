@@ -3,7 +3,7 @@
 # ruff: noqa: E501
 """The C3 and streamed-chat checks of the managed-MLS test, against any live MLS URL, admission-cap aware.
 
-``cd <this directory> && python canary_checks.py <mls_url> <out.json> [--min-saes-ok 4]`` (needs numpy; the
+``cd <this directory> && python canary_checks.py <mls_url> <out.json> [--min-saes-ok 4] [--min-saes-overlap 2]`` (needs numpy; the
 other two files it imports, ``c3_rows.py`` and ``hl1_inputs.py``, sit next to it) runs: the streamed chat with
 realm signals alone; 8 prompts through ``/llm/saes`` alone; then the same 8 concurrently with 8
 ``/llm/probes`` and the streamed chat once more.
@@ -13,7 +13,10 @@ Nothing is retried; every call's outcome is recorded and the report states, for 
 and for the probes: submitted, ok, shed (503), other errors, the peak number in flight among all
 submitted calls, and the peak overlap among the calls that succeeded (the concurrency actually achieved).
 
-Passes when: at least ``--min-saes-ok`` (default 4) of the 8 concurrent SAE calls succeeded, and for
+Passes when: at least ``--min-saes-ok`` (default 4) of the 8 concurrent SAE calls succeeded and the
+successful ones overlapped by at least ``--min-saes-overlap`` (default 2) at some instant; at least 1 of the 8
+concurrent probes returned 200, and every 200 probe response carries all requested heads with a non-null
+``prob``; and for
 all successful SAE responses rows = tokens with no empty row; near-exact cross-prompt rows = 0 and asserted
 stale rows = 0 (capture owner's criterion, 2026-12-17; the stale search runs over the successful concurrent
 responses against all alone rows); no probe or SAE error other than a 503 (503s are reported as shed and
@@ -121,9 +124,15 @@ def saes(base: str, prompt: str) -> dict:
         return json.load(r)
 
 
-def probe(base: str, conv: dict) -> int:
+def probe(base: str, conv: dict) -> dict:
     with post(base + "/llm/probes", H.request_body(conv)) as r:
-        return r.status
+        return json.load(r)
+
+
+def probe_complete(resp: dict) -> bool:
+    """A 200 probe response must carry every requested head with a non-null ``prob``."""
+    got = {r.get("probe") for r in resp.get("results", []) if r.get("prob") is not None}
+    return set(H.SERVED_HEADS) <= got
 
 
 def peak_overlap(calls: list[dict]) -> int:
@@ -148,7 +157,12 @@ def concurrency_report(calls: list[dict]) -> dict:
     }
 
 
-def run(base: str, words: list[int] = PROMPT_WORDS, min_saes_ok: int = 4) -> dict:
+def run(
+    base: str,
+    words: list[int] = PROMPT_WORDS,
+    min_saes_ok: int = 4,
+    min_saes_overlap: int = 2,
+) -> dict:
     base = base.rstrip("/")
     prompts = [C.make_prompt(100 + i, n) for i, n in enumerate(words)]
     chat_solo = stream_chat(base)
@@ -169,6 +183,12 @@ def run(base: str, words: list[int] = PROMPT_WORDS, min_saes_ok: int = 4) -> dic
         "chat_solo": chat_solo,
         "chat_concurrent": chat_conc,
         "min_saes_ok": min_saes_ok,
+        "min_saes_overlap": min_saes_overlap,
+        "probe_responses_incomplete": sum(
+            1
+            for c in probe_calls
+            if c["code"] == 200 and not probe_complete(c["value"])
+        ),
     }
     # rows checks over the prompts whose alone and concurrent calls both succeeded
     usable = [
@@ -203,6 +223,12 @@ def run(base: str, words: list[int] = PROMPT_WORDS, min_saes_ok: int = 4) -> dic
     reasons = []
     if out["saes_concurrent"]["ok"] < min_saes_ok:
         reasons.append("insufficient concurrent SAE coverage")
+    if out["saes_concurrent"]["peak_overlap_ok"] < min_saes_overlap:
+        reasons.append("insufficient concurrency overlap")
+    if out["probes_concurrent"]["ok"] < 1:
+        reasons.append("insufficient probe coverage")
+    if out["probe_responses_incomplete"]:
+        reasons.append("probe response content")
     if alone_bad:
         reasons.append("alone SAE calls failed")
     if (
@@ -221,8 +247,10 @@ def run(base: str, words: list[int] = PROMPT_WORDS, min_saes_ok: int = 4) -> dic
     return out
 
 
-def main(url: str, out_path: str, min_saes_ok: int = 4) -> int:
-    res = run(url, min_saes_ok=min_saes_ok)
+def main(
+    url: str, out_path: str, min_saes_ok: int = 4, min_saes_overlap: int = 2
+) -> int:
+    res = run(url, min_saes_ok=min_saes_ok, min_saes_overlap=min_saes_overlap)
     with open(out_path, "w") as f:
         json.dump(res, f, indent=1)
     summary = {k: v for k, v in res.items() if k != "stale"}
@@ -236,4 +264,9 @@ def main(url: str, out_path: str, min_saes_ok: int = 4) -> int:
 if __name__ == "__main__":
     args = sys.argv[1:]
     floor = int(args[args.index("--min-saes-ok") + 1]) if "--min-saes-ok" in args else 4
-    sys.exit(main(args[0], args[1], floor))
+    over = (
+        int(args[args.index("--min-saes-overlap") + 1])
+        if "--min-saes-overlap" in args
+        else 2
+    )
+    sys.exit(main(args[0], args[1], floor, over))
