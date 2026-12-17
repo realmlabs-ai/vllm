@@ -526,7 +526,6 @@ def test_canary_checks_pass_against_a_consistent_fake_mls_and_fail_on_a_stale_on
     from tests.a2_parity import canary_checks as K
 
     stale = {"on": False}
-    shed = {"left": 0}
 
     def rows_for(prompt):
         toks = [hash((prompt, i)) % 50000 for i in range(len(prompt.split()) * 2)]
@@ -561,12 +560,6 @@ def test_canary_checks_pass_against_a_consistent_fake_mls_and_fail_on_a_stale_on
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["content-length"])))
-            if self.path == "/llm/probes" and shed["left"] > 0:
-                shed["left"] -= 1
-                self.send_response(503)
-                self.send_header("content-length", "0")
-                self.end_headers()
-                return
             if self.path == "/llm/saes":
                 data = json.dumps(rows_for(body["prompt"])).encode()
                 ctype = "application/json"
@@ -589,11 +582,7 @@ def test_canary_checks_pass_against_a_consistent_fake_mls_and_fail_on_a_stale_on
     url = f"http://127.0.0.1:{srv.server_address[1]}"
     try:
         words = [20, 25, 30]
-        shed["left"] = (
-            5  # admission cap sheds the first probes: retried, counted, still passes
-        )
-        res = K.run(url, words)
-        assert res["pass"] and res["retries"]["admission_503"] >= 5
+        assert K.run(url, words)["pass"]
         stale["on"] = True
         bad = K.run(url, words)
         assert not bad["pass"]

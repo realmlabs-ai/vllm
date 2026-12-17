@@ -17,9 +17,6 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
-import threading
-import time
-import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
@@ -48,26 +45,13 @@ CHAT_BODY = {
 }
 
 
-RETRIES = {"admission_503": 0}
-_LOCK = threading.Lock()
-
-
-def post(url: str, body: dict, timeout: int = 900, attempts: int = 12):
-    """POST JSON. An HTTP 503 (MLS's admission cap, ``LLM_SERVICE_EXTRACT_MAX_INFLIGHT``) is retried
-    after a short pause and counted in ``RETRIES``; any other error, or the last 503, is raised."""
-    data = json.dumps(body).encode()
-    for attempt in range(attempts):
-        req = urllib.request.Request(
-            url, data=data, headers={"content-type": "application/json"}
-        )
-        try:
-            return urllib.request.urlopen(req, timeout=timeout)
-        except urllib.error.HTTPError as e:
-            if e.code != 503 or attempt == attempts - 1:
-                raise
-            with _LOCK:
-                RETRIES["admission_503"] += 1
-            time.sleep(1.0 + 0.5 * attempt)
+def post(url: str, body: dict, timeout: int = 900):
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode(),
+        headers={"content-type": "application/json"},
+    )
+    return urllib.request.urlopen(req, timeout=timeout)
 
 
 def has_signals(obj) -> bool:
@@ -143,7 +127,6 @@ def run(base: str, words: list[int] = PROMPT_WORDS) -> dict:
         "probe_status": probe_status,
         "chat_solo": chat_solo,
         "chat_concurrent": chat_conc,
-        "retries": dict(RETRIES),
     }
     chats_ok = all(
         c["status"] == 200 and c["done"] and c["chunks_with_signals"] >= 1
