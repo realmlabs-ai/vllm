@@ -92,7 +92,7 @@ def managed_env(python, front, art_dir, tag, qwen_snapshot, ranking):
         "VLLM_CHILD_ACTIVATION_CACHE_GB": "2",
         "VLLM_CHILD_ENABLE_PREFIX_CACHING": "1",
         "VLLM_CHILD_CAPTURE_ROOT": str(tmp / "caps"),
-        "VLLM_CHILD_PII_CAPTURE": "0",
+        "VLLM_CHILD_PII_CAPTURE": "1",
         "VLLM_CHILD_ENV_PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         "VLLM_CHILD_ENV_PYTHONPATH": child_path,
         "VLLM_CHILD_GRAPHSAFE_KEYS": GRAPHSAFE,
