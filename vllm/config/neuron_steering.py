@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Per-request neuron steering from a fixed neuron ranking (MLP-intermediate transport maps).
 
-The engine loads a ranking at start (Veer's ``steer.json``): neurons in rank order, each a
+The engine loads a ranking at start (``steer.json``): neurons in rank order, each a
 ``(layer, neuron)`` of the inputs ``h`` of ``mlp.down_proj``, with an orientation ``s`` (+1/-1)
 and 101 activation percentiles ``qA``. A request steers with a spec string::
 
@@ -14,8 +14,8 @@ which rewrites the top ``k`` neurons of the ranking at every token of that reque
 
 with ``theta = qA[j][round(100 q)]`` if ``s > 0`` else ``qA[j][100 - round(100 q)]``, and
 ``c = -(1 + strength)`` (reflect: away from the behaviour) or ``c = strength`` (amplify: toward).
-This mirrors Veer's ``cpc_space/app.py``. Any ``k`` up to the ranking's length, any ``q`` in
-[0, 1] and any finite ``strength >= 0`` is accepted; the neurons and layers are fixed by the file,
+This mirrors the reference implementation of these formulas. Any ``k`` up to the ranking's length,
+any ``q`` in [0, 1] and any finite ``strength >= 0`` is accepted; the neurons and layers are fixed by the file,
 so the model's tables and compiled graphs do not depend on what requests send.
 
 File format (``steer.json``)::
