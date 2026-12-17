@@ -1,6 +1,6 @@
 """CPU checks of per-request neuron steering (spec strings over a fixed ranking).
 
-1. The op equals Veer's cpc/steer.py formulas (reflect / amplify), written out per token.
+1. The op equals the reference formulas (reflect / amplify), written out per token.
 2. The op equals the previous preset op (commit f90705fc9) bit for bit on the same steering.
 3. Unsteered tokens and neurons outside a request's top k are bit-identical.
 4. Spec parsing: accepted and rejected strings.
@@ -43,8 +43,8 @@ def _op(layer, x, specs):
     return ns.apply_neuron_steering(x, *tables, *_vectors(specs))
 
 
-def _veer(layer, x, specs):
-    """Veer's formulas, per token and neuron, straight from the ranking."""
+def _reference(layer, x, specs):
+    """The reference formulas, per token and neuron, straight from the ranking."""
     ref = x.clone()
     for t, sp in enumerate(specs):
         if not sp:
@@ -66,11 +66,11 @@ def _veer(layer, x, specs):
 
 
 @pytest.mark.parametrize("layer", [3, 4])
-def test_op_matches_veers_formulas_and_leaves_the_rest_alone(layer):
+def test_op_matches_reference_formulas_and_leaves_the_rest_alone(layer):
     x = (torch.randn(T, WIDTH) * 2).to(torch.bfloat16)
     specs = _token_specs()
     out = _op(layer, x, specs)
-    assert torch.equal(out, _veer(layer, x, specs))
+    assert torch.equal(out, _reference(layer, x, specs))
     unsteered = torch.tensor([sp is None for sp in specs])
     assert torch.equal(out[unsteered], x[unsteered])
     layer_neurons = {nn for lay, nn in RANKING["neurons"] if lay == layer}
