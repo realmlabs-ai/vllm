@@ -1,14 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # ruff: noqa: E501
-"""The C3 and streamed-chat checks of the managed-MLS test, against any live MLS URL.
+"""The C3 and streamed-chat checks of the managed-MLS test, against any live MLS URL, admission-cap aware.
 
-``cd <this directory> && python canary_checks.py <mls_url> <out.json>`` (needs numpy; the other two files it
-imports, ``c3_rows.py`` and ``hl1_inputs.py``, sit next to it) runs: the streamed chat with realm signals alone; 8 prompts through
-``/llm/saes`` alone; then the same 8 concurrently with 8 ``/llm/probes`` and the streamed chat once more.
-Passes when: rows = tokens and no row is empty; near-exact cross-prompt rows = 0 and asserted stale
-rows = 0 (criterion of the capture owner, 2026-12-17); every probe returns 200; both chat streams
-return 200 and ``[DONE]`` with at least one chunk carrying non-empty ``realm_signals``.
+``cd <this directory> && python canary_checks.py <mls_url> <out.json> [--min-saes-ok 4]`` (needs numpy; the
+other two files it imports, ``c3_rows.py`` and ``hl1_inputs.py``, sit next to it) runs: the streamed chat with
+realm signals alone; 8 prompts through ``/llm/saes`` alone; then the same 8 concurrently with 8
+``/llm/probes`` and the streamed chat once more.
+
+MLS sheds extract requests above ``LLM_SERVICE_EXTRACT_MAX_INFLIGHT`` after a queue timeout (HTTP 503).
+Nothing is retried; every call's outcome is recorded and the report states, for the concurrent SAE calls
+and for the probes: submitted, ok, shed (503), other errors, the peak number in flight among all
+submitted calls, and the peak overlap among the calls that succeeded (the concurrency actually achieved).
+
+Passes when: at least ``--min-saes-ok`` (default 4) of the 8 concurrent SAE calls succeeded, and for
+all successful SAE responses rows = tokens with no empty row; near-exact cross-prompt rows = 0 and asserted
+stale rows = 0 (capture owner's criterion, 2026-12-17; the stale search runs over the successful concurrent
+responses against all alone rows); no probe or SAE error other than a 503 (503s are reported as shed and
+are not gating; correlate them with the service journal); both chat streams return 200 and ``[DONE]`` with at
+least one chunk carrying non-empty ``realm_signals``.
 Exit 0 on pass, 1 on fail; the result is saved to ``out.json``.
 """
 
@@ -17,6 +27,8 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
+import time
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
@@ -66,18 +78,33 @@ def has_signals(obj) -> bool:
 
 def stream_chat(base: str) -> dict:
     done, with_signals = False, 0
-    with post(base + "/llm/v1/chat/completions", CHAT_BODY) as r:
-        status = r.status
-        for raw in r:
-            line = raw.decode().strip()
-            if not line.startswith("data:"):
-                continue
-            payload = line[5:].strip()
-            if payload == "[DONE]":
-                done = True
-            else:
-                with_signals += has_signals(json.loads(payload))
+    try:
+        with post(base + "/llm/v1/chat/completions", CHAT_BODY) as r:
+            status = r.status
+            for raw in r:
+                line = raw.decode().strip()
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == "[DONE]":
+                    done = True
+                else:
+                    with_signals += has_signals(json.loads(payload))
+    except urllib.error.HTTPError as e:
+        status = e.code
     return {"status": status, "done": done, "chunks_with_signals": with_signals}
+
+
+def timed(fn, *args) -> dict:
+    """Run ``fn``; record outcome code (HTTP status, or ``error``) and the call's start/end times."""
+    t0 = time.monotonic()
+    try:
+        value, code = fn(*args), 200
+    except urllib.error.HTTPError as e:
+        value, code = None, e.code
+    except Exception:  # noqa: BLE001 - recorded, gates as an other error
+        value, code = None, "error"
+    return {"code": code, "start": t0, "end": time.monotonic(), "value": value}
 
 
 def saes(base: str, prompt: str) -> dict:
@@ -91,7 +118,6 @@ def saes(base: str, prompt: str) -> dict:
         "return_signal": SIGNAL,
     }
     with post(base + "/llm/saes", body) as r:
-        assert r.status == 200, r.status
         return json.load(r)
 
 
@@ -100,50 +126,103 @@ def probe(base: str, conv: dict) -> int:
         return r.status
 
 
-def run(base: str, words: list[int] = PROMPT_WORDS) -> dict:
+def peak_overlap(calls: list[dict]) -> int:
+    """Largest number of the given calls whose [start, end] intervals overlap at one instant."""
+    events = sorted([(c["start"], 1) for c in calls] + [(c["end"], -1) for c in calls])
+    cur = top = 0
+    for _, d in events:
+        cur += d
+        top = max(top, cur)
+    return top
+
+
+def concurrency_report(calls: list[dict]) -> dict:
+    ok = [c for c in calls if c["code"] == 200]
+    return {
+        "submitted": len(calls),
+        "ok": len(ok),
+        "shed_503": sum(c["code"] == 503 for c in calls),
+        "other_errors": sum(c["code"] not in (200, 503) for c in calls),
+        "peak_in_flight_submitted": peak_overlap(calls),
+        "peak_overlap_ok": peak_overlap(ok),
+    }
+
+
+def run(base: str, words: list[int] = PROMPT_WORDS, min_saes_ok: int = 4) -> dict:
     base = base.rstrip("/")
     prompts = [C.make_prompt(100 + i, n) for i, n in enumerate(words)]
     chat_solo = stream_chat(base)
-    alone_r = [saes(base, p) for p in prompts]
-    alone, tokens = [C.rows_of(r) for r in alone_r], [r["tokens"] for r in alone_r]
+    alone_calls = [timed(saes, base, p) for p in prompts]
+    alone_bad = [i for i, c in enumerate(alone_calls) if c["code"] != 200]
     convs = H.build()[:8]
     with ThreadPoolExecutor(17) as ex:
-        sae_f = [ex.submit(saes, base, p) for p in prompts]
-        probe_f = [ex.submit(probe, base, c) for c in convs]
+        sae_f = [ex.submit(timed, saes, base, p) for p in prompts]
+        probe_f = [ex.submit(timed, probe, base, c) for c in convs]
         chat_f = ex.submit(stream_chat, base)
-        conc = [C.rows_of(f.result()) for f in sae_f]
-        probe_status = [f.result() for f in probe_f]
+        sae_calls = [f.result() for f in sae_f]
+        probe_calls = [f.result() for f in probe_f]
         chat_conc = chat_f.result()
-    stale = C.stale_rows([r for _, r in alone], [r for _, r in conc], tokens)
-    structure = [C.structure_problems(n, r) for n, r in alone + conc]
     out = {
-        "n_tokens": [n for n, _ in alone],
-        "structure_ok": all(
-            not s["missing_rows"] and not s["empty_rows"] for s in structure
-        ),
-        "n_stale": {k: len(v) for k, v in stale.items()},
-        "stale": {k: v[:50] for k, v in stale.items()},
-        "agreement": [C.agreement(a[1], c[1]) for a, c in zip(alone, conc)],
-        "probe_status": probe_status,
+        "alone_failed_prompts": alone_bad,
+        "saes_concurrent": concurrency_report(sae_calls),
+        "probes_concurrent": concurrency_report(probe_calls),
         "chat_solo": chat_solo,
         "chat_concurrent": chat_conc,
+        "min_saes_ok": min_saes_ok,
     }
+    # rows checks over the prompts whose alone and concurrent calls both succeeded
+    usable = [
+        i
+        for i in range(len(prompts))
+        if i not in alone_bad and sae_calls[i]["code"] == 200
+    ]
+    alone = {i: C.rows_of(alone_calls[i]["value"]) for i in usable}
+    conc = {i: C.rows_of(sae_calls[i]["value"]) for i in usable}
+    stale = {"strict": [], "prefix": [], "asserted": [], "near_exact": []}
+    if usable:
+        tokens = [alone_calls[i]["value"]["tokens"] for i in usable]
+        stale = C.stale_rows(
+            [alone[i][1] for i in usable], [conc[i][1] for i in usable], tokens
+        )
+    structure = [C.structure_problems(*alone[i]) for i in usable] + [
+        C.structure_problems(*conc[i]) for i in usable
+    ]
+    out.update(
+        usable_prompts=usable,
+        structure_ok=all(
+            not s["missing_rows"] and not s["empty_rows"] for s in structure
+        ),
+        n_stale={k: len(v) for k, v in stale.items()},
+        stale={k: v[:50] for k, v in stale.items()},
+        agreement=[C.agreement(alone[i][1], conc[i][1]) for i in usable],
+    )
     chats_ok = all(
         c["status"] == 200 and c["done"] and c["chunks_with_signals"] >= 1
         for c in (chat_solo, chat_conc)
     )
-    out["pass"] = bool(
-        out["structure_ok"]
-        and not stale["near_exact"]
-        and not stale["asserted"]
-        and set(probe_status) == {200}
-        and chats_ok
-    )
+    reasons = []
+    if out["saes_concurrent"]["ok"] < min_saes_ok:
+        reasons.append("insufficient concurrent SAE coverage")
+    if alone_bad:
+        reasons.append("alone SAE calls failed")
+    if (
+        out["saes_concurrent"]["other_errors"]
+        or out["probes_concurrent"]["other_errors"]
+    ):
+        reasons.append("errors other than 503")
+    if not out["structure_ok"]:
+        reasons.append("row structure")
+    if stale["near_exact"] or stale["asserted"]:
+        reasons.append("near-exact or asserted stale rows")
+    if not chats_ok:
+        reasons.append("streamed chat")
+    out["fail_reasons"] = reasons
+    out["pass"] = not reasons
     return out
 
 
-def main(url: str, out_path: str) -> int:
-    res = run(url)
+def main(url: str, out_path: str, min_saes_ok: int = 4) -> int:
+    res = run(url, min_saes_ok=min_saes_ok)
     with open(out_path, "w") as f:
         json.dump(res, f, indent=1)
     summary = {k: v for k, v in res.items() if k != "stale"}
@@ -155,4 +234,6 @@ def main(url: str, out_path: str) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1], sys.argv[2]))
+    args = sys.argv[1:]
+    floor = int(args[args.index("--min-saes-ok") + 1]) if "--min-saes-ok" in args else 4
+    sys.exit(main(args[0], args[1], floor))

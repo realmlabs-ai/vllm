@@ -515,76 +515,128 @@ def test_stop_child_stops_only_the_process_group_serving_that_port():
             p.wait()
 
 
-def test_canary_checks_pass_against_a_consistent_fake_mls_and_fail_on_a_stale_one():
+def _fake_mls(saes_cap=100, probe_cap=100, probe_code=None, delay=0.6):
+    """A fake MLS: per-endpoint in-flight cap answered with 503 (like the extract admission cap)."""
     import hashlib
     import json
     import threading
+    import time
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     import numpy as np
 
     from tests.a2_parity import canary_checks as K
 
-    stale = {"on": False}
+    state = {"stale": False, "inflight": {"/llm/saes": 0, "/llm/probes": 0}}
+    caps = {"/llm/saes": saes_cap, "/llm/probes": probe_cap}
+    lock = threading.Lock()
+    stale_src = K.C.make_prompt(100, 150)[:20]
+    stale_dst = K.C.make_prompt(101, 300)[:20]
 
     def rows_for(prompt):
         toks = [hash((prompt, i)) % 50000 for i in range(len(prompt.split()) * 2)]
-        idx, vals = [], []
+        idx = []
         for t in range(len(toks)):
-            seed = int(hashlib.sha256(f"{prompt[:20]}{t}".encode()).hexdigest()[:8], 16)
-            if (
-                stale["on"]
-                and prompt.startswith(K.C.make_prompt(101, 300)[:20])
-                and t == 5
-            ):
-                seed = int(
-                    hashlib.sha256(
-                        f"{K.C.make_prompt(100, 150)[:20]}7".encode()
-                    ).hexdigest()[:8],
-                    16,
-                )
+            key = f"{prompt[:20]}{t}"
+            if state["stale"] and prompt.startswith(stale_dst) and t == 5:
+                key = f"{stale_src}7"
+            seed = int(hashlib.sha256(key.encode()).hexdigest()[:8], 16)
             for f in np.unique(
                 np.random.default_rng(seed).choice(65536, 50, replace=False)
             ):
                 idx.append([t, int(f)])
-                vals.append(1.0)
-        return {
-            "tokens": toks,
-            "sparse_activations_indices": idx,
-            "sparse_activations_values": vals,
-        }
+        return {"tokens": toks, "sparse_activations_indices": idx}
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
 
-        def do_POST(self):
-            body = json.loads(self.rfile.read(int(self.headers["content-length"])))
-            if self.path == "/llm/saes":
-                data = json.dumps(rows_for(body["prompt"])).encode()
-                ctype = "application/json"
-            elif self.path == "/llm/probes":
-                data, ctype = b"{}", "application/json"
-            else:
-                chunk = json.dumps(
-                    {"choices": [{"delta": {"realm_signals": {"a": [1]}}}]}
-                )
-                data = f"data: {chunk}\n\ndata: [DONE]\n\n".encode()
-                ctype = "text/event-stream"
-            self.send_response(200)
+        def reply(self, code, data=b"{}", ctype="application/json"):
+            self.send_response(code)
             self.send_header("content-type", ctype)
             self.send_header("content-length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
 
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+            if self.path in caps:
+                with lock:
+                    shed = state["inflight"][self.path] >= caps[self.path]
+                    if not shed:
+                        state["inflight"][self.path] += 1
+                if shed:
+                    return self.reply(503)
+                time.sleep(delay)
+                try:
+                    if self.path == "/llm/probes":
+                        return self.reply(probe_code or 200)
+                    return self.reply(
+                        200, json.dumps(rows_for(body["prompt"])).encode()
+                    )
+                finally:
+                    with lock:
+                        state["inflight"][self.path] -= 1
+            chunk = json.dumps({"choices": [{"delta": {"realm_signals": {"a": [1]}}}]})
+            self.reply(
+                200, f"data: {chunk}\n\ndata: [DONE]\n\n".encode(), "text/event-stream"
+            )
+
     srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    url = f"http://127.0.0.1:{srv.server_address[1]}"
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}", state
+
+
+def test_canary_checks_report_shed_and_achieved_concurrency_and_gate_on_coverage():
+    from tests.a2_parity import canary_checks as K
+
+    words = [20, 25, 30, 22, 28, 24, 26, 21]
+    srv, url, _ = _fake_mls(saes_cap=4, probe_cap=4)
     try:
-        words = [20, 25, 30]
-        assert K.run(url, words)["pass"]
-        stale["on"] = True
-        bad = K.run(url, words)
-        assert not bad["pass"]
+        res = K.run(
+            url, words
+        )  # cap 4: >= 4 of 8 succeed, the rest are shed, probes shed too
+        s, p = res["saes_concurrent"], res["probes_concurrent"]
+        assert res["pass"], res["fail_reasons"]
+        assert s["submitted"] == 8 and s["ok"] + s["shed_503"] == 8 and s["ok"] >= 4
+        assert s["other_errors"] == 0 and s["shed_503"] >= 1  # the cap is visible
+        assert 1 <= s["peak_overlap_ok"] <= s["ok"]
+        assert p["ok"] + p["shed_503"] == 8 and p["shed_503"] >= 1
+        assert s["peak_in_flight_submitted"] >= s["peak_overlap_ok"]
+    finally:
+        srv.shutdown()
+
+    srv, url, _ = _fake_mls(saes_cap=2)  # only 2 succeed: coverage too low
+    try:
+        res = K.run(url, words)
+        assert (
+            not res["pass"]
+            and "insufficient concurrent SAE coverage" in res["fail_reasons"]
+        )
+        assert K.run(url, words, min_saes_ok=2)["pass"]  # the floor is a parameter
+    finally:
+        srv.shutdown()
+
+
+def test_canary_checks_fail_on_stale_rows_and_on_errors_other_than_503():
+    from tests.a2_parity import canary_checks as K
+
+    words = [20, 25, 30]
+    srv, url, state = _fake_mls()
+    try:
+        assert K.run(url, words, min_saes_ok=3)["pass"]
+        state["stale"] = True  # a concurrent row copied from another prompt
+        bad = K.run(url, words, min_saes_ok=3)
+        assert (
+            not bad["pass"]
+            and "near-exact or asserted stale rows" in bad["fail_reasons"]
+        )
+    finally:
+        srv.shutdown()
+
+    srv, url, _ = _fake_mls(probe_code=500)
+    try:
+        res = K.run(url, words, min_saes_ok=3)
+        assert not res["pass"] and "errors other than 503" in res["fail_reasons"]
     finally:
         srv.shutdown()
