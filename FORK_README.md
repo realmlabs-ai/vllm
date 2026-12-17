@@ -27,6 +27,8 @@ These capabilities were already in the code when Realm took it over (at commit [
 | **A Rust server frontend and serving additions** | Extra server pieces. | `rust/src/server/`, `vllm/entrypoints/serve/` |
 | **Docs and examples** | Capture-consumer guide, design notes, example plug-ins. | `docs/features/`, `docs/design/`, `examples/capture_consumers/` |
 
+RhizoNymph's own description of these features is the "About This Fork" section of the README on `feat/integration` (commit [`9c92c0ea`](https://github.com/realmlabs-ai/vllm/commit/9c92c0eac9), 2026-06-26); this file does not repeat it.
+
 Two caveats. First, the counts above are commit counts per path in this repository's history, not lines of code. Second, I did not classify authorship for every file of the fork's delta (the fork also carries items that the project's internal planning page lists as not needed by MLS); only the rows above were checked.
 
 **RhizoNymph's current branches were not compared.** His repository has kept moving since the shared point: his `feat/integration` is 9,946 commits ahead of ours and 11 behind (the GitHub compare numbers; I did not break the 9,946 down, but it includes upstream he has merged since). Whatever he has built since 2026-06-29 is outside this document.
