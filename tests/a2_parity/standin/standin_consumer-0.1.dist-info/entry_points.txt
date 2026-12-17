@@ -1,2 +1,0 @@
-[vllm.capture_consumers]
-standin_cuda = standin_consumer:CudaThreadConsumer
