@@ -1,7 +1,7 @@
 """``layer_mix``: a weighted layer-norm sum of member residuals, on the GPU.
 
 The point is to send one float32 ``[rows, hidden]`` tensor out of the GPU
-instead of one tensor per tap (MLS's PII head mixes 32 decoder blocks). A
+instead of one tensor per tap (a downstream PII head can mix 32 decoder blocks). A
 member may be a group of taps summed in the model dtype before normalizing,
 which rebuilds a block vLLM never materializes (``post_attn + mlp_out``).
 Pinned here:
@@ -99,7 +99,7 @@ def _hiddens(n_rows, seed=0):
 
 
 def _downstream(hs, rows, weights, members=MEMBERS):
-    """The sum as a consumer computes it from the captured taps (MLS's pool)."""
+    """The sum as a consumer computes it from the captured taps."""
     out = None
     for w, group in zip(torch.tensor(weights, dtype=torch.float32), members):
         r = None
