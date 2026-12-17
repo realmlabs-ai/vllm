@@ -384,3 +384,22 @@ def test_every_gpu_test_resolves_its_fixtures():
         "fixture" not in out.stdout.lower() or "not found" not in out.stdout.lower()
     ), out.stdout[-1500:]
     assert out.returncode in (0, 5), out.stdout[-1500:]
+
+
+def test_standin_consumer_is_registered_and_builds_its_spec():
+    import importlib
+    import sys
+
+    standin = HERE / "standin"
+    ep = (standin / "standin_consumer-0.1.dist-info" / "entry_points.txt").read_text()
+    assert "standin_cuda = standin_consumer:CudaThreadConsumer" in ep
+    sys.path.insert(0, str(standin))
+    try:
+        mod = importlib.import_module("standin_consumer")
+        c = mod.CudaThreadConsumer(None, {"layer": "17", "log": "/dev/null"})
+        assert c.global_capture_spec().hooks == {"pre_attn": [17]}
+        assert mod.CudaThreadConsumer.declared_graphsafe_keys({"layer": "17"}) == [
+            "17:pre_attn"
+        ]
+    finally:
+        sys.path.remove(str(standin))

@@ -36,6 +36,24 @@ GRAPHSAFE_ALL = [f"{i}:pre_attn" for i in range(1, 32)] + [
 ]
 
 
+ARMS = ["cand", "fixed", "fork"]
+
+
+def _arm_python_and_path(arm, request):
+    """``fixed`` = the candidate venv with ``A2_FIXED_TREE`` (a copy of the candidate's ``vllm``
+    package with the fix applied) ahead of it on ``PYTHONPATH``."""
+    opt = "--a2-reference-python" if arm == "fork" else "--a2-candidate-python"
+    python = request.config.getoption(opt)
+    if not python:
+        pytest.skip(f"{opt} not given")
+    if arm != "fixed":
+        return python, []
+    tree = os.environ.get("A2_FIXED_TREE")
+    if not tree:
+        pytest.skip("A2_FIXED_TREE not set")
+    return python, [tree]
+
+
 def _consumers(mls: str, sae_repo: str, tag: str) -> list[str]:
     sae = (
         f"sae_streaming:stream_addr=ipc:///tmp/a2-sae-{tag}.sock,layer=17,hook=pre_attn,"
@@ -64,7 +82,7 @@ def root(art_dir) -> Path:
     return Path(tempfile.mkdtemp(prefix="a2-cap-", dir=art_dir))
 
 
-@pytest.mark.parametrize("arm", ["cand", "fork"])
+@pytest.mark.parametrize("arm", ARMS)
 def test_child_starts_with_streaming_consumers_and_graphs(
     arm, request, qwen_snapshot, ranking_path, root, art_dir, recorder
 ):
@@ -73,14 +91,12 @@ def test_child_starts_with_streaming_consumers_and_graphs(
     sae_repo = os.environ.get("A2_SAE_REPO", "realmlabs-ai/Qwen3.5-9B-Base-SAE")
     if not (mls and site):
         pytest.skip("A2_STREAMING_MLS / A2_STREAMING_SITE not set")
-    opt = "--a2-candidate-python" if arm == "cand" else "--a2-reference-python"
-    python = request.config.getoption(opt)
-    if not python:
-        pytest.skip(f"{opt} not given")
+    python, front = _arm_python_and_path(arm, request)
     log = art_dir / f"streaming_start_{arm}.log"
     env = {
         "PYTHONPATH": os.pathsep.join(
             [
+                *front,
                 str(HERE / "instr"),
                 f"{mls}/integrations/vllm_streaming",
                 f"{mls}/src",
@@ -116,7 +132,7 @@ def test_child_starts_with_streaming_consumers_and_graphs(
     assert out["egress_failures"] == 0, out
 
 
-@pytest.mark.parametrize("arm", ["cand", "fork"])
+@pytest.mark.parametrize("arm", ARMS)
 def test_child_starts_with_cuda_thread_consumer_and_graphs(
     arm, request, qwen_snapshot, ranking_path, root, art_dir, recorder
 ):
@@ -125,15 +141,12 @@ def test_child_starts_with_cuda_thread_consumer_and_graphs(
     The consumer starts a CUDA thread on its first capture, so any engine-internal request that
     reaches it before graph capture breaks start-up; its log must list no synthetic request.
     """
-    opt = "--a2-candidate-python" if arm == "cand" else "--a2-reference-python"
-    python = request.config.getoption(opt)
-    if not python:
-        pytest.skip(f"{opt} not given")
+    python, front = _arm_python_and_path(arm, request)
     log = art_dir / f"standin_start_{arm}.log"
     seen = art_dir / f"standin_start_{arm}.requests"
     seen.unlink(missing_ok=True)
     env = {
-        "PYTHONPATH": str(HERE / "standin"),
+        "PYTHONPATH": os.pathsep.join([*front, str(HERE / "standin")]),
         "A2_INSTR_LOG": str(art_dir / f"standin_start_{arm}.instr.jsonl"),
     }
     keys = dict.fromkeys(["17:pre_attn", *GRAPHSAFE_ALL])
