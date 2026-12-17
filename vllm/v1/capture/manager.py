@@ -67,6 +67,17 @@ from vllm.v1.capture.types import (
 
 logger = logging.getLogger(__name__)
 
+_IN_GRAPH_CAPTURE = (
+    "capture planning or dispatch ran during CUDA graph capture; engine-internal "
+    "forwards must run under capture_suspended()"
+)
+
+
+def _assert_not_capturing() -> None:
+    capturing = torch.cuda.is_initialized() and torch.cuda.is_current_stream_capturing()
+    assert not capturing, _IN_GRAPH_CAPTURE
+
+
 _CAPTURE_RESULT_SEVERITY: dict[CaptureStatus, int] = {
     "pending": 0,
     "ok": 1,
@@ -690,6 +701,7 @@ class CaptureManager:
         consumers; each entry's ``consumer_mask`` records which consumers
         want it.
         """
+        _assert_not_capturing()
         num_requests = len(batch_view.req_ids)
         if (
             len(batch_view.num_prompt_tokens) != num_requests
@@ -1078,6 +1090,7 @@ class CaptureManager:
         dispatch loop, so a failure in one sink never blocks delivery
         to the others.
         """
+        _assert_not_capturing()
         # Pull global-spec rows out of the persistent buffers into
         # ``scratch_gpu`` first, so the rest of this method treats global
         # and client keys uniformly. No-op when no global key captured.

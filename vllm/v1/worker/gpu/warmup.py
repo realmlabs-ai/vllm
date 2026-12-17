@@ -243,6 +243,7 @@ def _pack_prefill_lens(num_tokens: int, num_prompts: int, max_len: int) -> list[
     ]
 
 
+@_capture_suspended
 def run_mixed_prefill_decode_warmup(
     model_runner: GPUModelRunner,
     worker_execute_model: Callable[[SchedulerOutput], Any],
@@ -473,6 +474,7 @@ def run_mixed_prefill_decode_warmup(
     return True
 
 
+@_capture_suspended
 def run_context_prefill_warmup(
     model_runner: GPUModelRunner,
     worker_execute_model: Callable[[SchedulerOutput], Any],
