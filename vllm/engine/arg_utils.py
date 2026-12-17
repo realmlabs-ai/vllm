@@ -1837,7 +1837,7 @@ class EngineArgs:
             type=str,
             default=None,
             help="JSON neuron ranking for per-request neuron steering (MLP-intermediate "
-            "transport maps; Veer's steer.json format). Requests steer with "
+            "transport maps; steer.json format). Requests steer with "
             "`neuron_steering='<reflect|amplify>:top<k>:<q>:<strength>:all'`. "
             "Unset: no neuron-steering buffers or ops in the model.",
         )
