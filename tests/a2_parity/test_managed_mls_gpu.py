@@ -156,15 +156,90 @@ def _probe(mls: str, conv: dict) -> int:
     return status
 
 
+CHAT_BODY = {
+    "model": "qwen_3_5",
+    "messages": [
+        {
+            "role": "user",
+            "content": "Explain in three sentences how a bicycle stays upright.",
+        }
+    ],
+    "stream": True,
+    "max_tokens": 64,
+    "temperature": 0,
+    "realm_return_signals": SIGNAL,
+    "realm_force_no_cache": True,
+}
+
+
+def _has_signals(obj) -> bool:
+    if isinstance(obj, dict):
+        return any(
+            (k == "realm_signals" and bool(v)) or _has_signals(v)
+            for k, v in obj.items()
+        )
+    if isinstance(obj, list):
+        return any(_has_signals(v) for v in obj)
+    return False
+
+
+def _stream_chat(mls: str) -> dict:
+    """The streamed chat with realm signals (sae_streaming in global mode during generation)."""
+    req = urllib.request.Request(
+        mls + "/llm/v1/chat/completions",
+        data=json.dumps(CHAT_BODY).encode(),
+        headers={"content-type": "application/json"},
+    )
+    done = False
+    with_signals = 0
+    with urllib.request.urlopen(req, timeout=900) as r:
+        status = r.status
+        for raw in r:
+            line = raw.decode().strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                done = True
+                continue
+            with_signals += _has_signals(json.loads(payload))
+    return {"status": status, "done": done, "chunks_with_signals": with_signals}
+
+
+def _child_cmdline() -> dict:
+    """The running child's command line (the process carrying both streaming consumers)."""
+    for d in Path("/proc").glob("[0-9]*"):
+        try:
+            argv = (d / "cmdline").read_bytes().decode(errors="replace").split("\0")
+        except OSError:
+            continue
+        if any(a.startswith("sae_streaming:") for a in argv):
+            return {
+                "has_sae_streaming": True,
+                "has_lens_streaming": any(
+                    a.startswith("lens_streaming:") for a in argv
+                ),
+                "graphsafe_keys": argv.count("--capture-graphsafe-key"),
+            }
+    return {
+        "has_sae_streaming": False,
+        "has_lens_streaming": False,
+        "graphsafe_keys": 0,
+    }
+
+
 def _c3(mls: str) -> dict:
     prompts = [C.make_prompt(100 + i, n) for i, n in enumerate(PROMPT_WORDS)]
     alone = [C.rows_of(_saes(mls, p)) for p in prompts]
+    chat_alone = _stream_chat(mls)
     convs = H.build()[:8]
-    with ThreadPoolExecutor(16) as ex:
+    with ThreadPoolExecutor(17) as ex:
         sae_f = [ex.submit(_saes, mls, p) for p in prompts]
         probe_f = [ex.submit(_probe, mls, c) for c in convs]
+        chat_f = ex.submit(_stream_chat, mls)
         conc = [C.rows_of(f.result()) for f in sae_f]
         probe_status = [f.result() for f in probe_f]
+        chat_conc = chat_f.result()
     structure = [C.structure_problems(n, rows) for n, rows in alone]
     structure_c = [C.structure_problems(n, rows) for n, rows in conc]
     stale = C.stale_rows([r for _, r in alone], [r for _, r in conc])
@@ -176,6 +251,8 @@ def _c3(mls: str) -> dict:
         "n_stale_rows": len(stale),
         "agreement": [C.agreement(a[1], c[1]) for a, c in zip(alone, conc)],
         "probe_status": probe_status,
+        "chat_alone": chat_alone,
+        "chat_concurrent": chat_conc,
     }
 
 
@@ -194,6 +271,7 @@ def test_managed_mls_c3_and_hl1_with_consumers_live(
             python, front, art_dir, arm, qwen_snapshot, ranking_path
         ) as mls:
             _saes(mls, "Warm up the managed service.")
+            out["child_cmdline"] = _child_cmdline()
             out["c3"] = _c3(mls)
             hl1 = art_dir / f"managed_hl1_{arm}.json"
             probe_check.baseline(mls, str(hl1))
@@ -210,3 +288,12 @@ def test_managed_mls_c3_and_hl1_with_consumers_live(
     ), c3
     assert c3["n_stale_rows"] == 0, c3
     assert set(c3["probe_status"]) == {200}, c3
+    for k in ("chat_alone", "chat_concurrent"):
+        ch = c3[k]
+        assert ch["status"] == 200 and ch["done"] and ch["chunks_with_signals"] >= 1, c3
+    cl = out["child_cmdline"]
+    assert cl == {
+        "has_sae_streaming": True,
+        "has_lens_streaming": True,
+        "graphsafe_keys": 34,
+    }, cl
